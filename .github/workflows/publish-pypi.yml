@@ -1,4 +1,4 @@
-name: Publish reviewgate-mcp to PyPI and Official MCP Registry
+name: Publish reviewgate-ios-mcp to PyPI and Official MCP Registry
 
 on:
   workflow_dispatch:
@@ -61,8 +61,8 @@ jobs:
           pkg_name = project["name"]
           pkg_version = project["version"]
 
-          if pkg_name != "reviewgate-mcp":
-              raise SystemExit(f"Expected pyproject.toml name 'reviewgate-mcp', got {pkg_name!r}")
+          if pkg_name != "reviewgate-ios-mcp":
+              raise SystemExit(f"Expected pyproject.toml name 'reviewgate-ios-mcp', got {pkg_name!r}")
 
           readme_text = Path("README.md").read_text(encoding="utf-8")
           marker = "<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->"
@@ -100,7 +100,7 @@ jobs:
               schema = json.loads(resp.read().decode("utf-8"))
 
           jsonschema.validate(instance=server, schema=schema)
-          print(f"[OK] Verified refs/heads/main, reviewgate-mcp=={pkg_version}, README marker, and 2025-12-11 server.json schema")
+          print(f"[OK] Verified refs/heads/main, reviewgate-ios-mcp=={pkg_version}, README marker, and 2025-12-11 server.json schema")
           PY
 
       - name: Build wheel and sdist
@@ -126,8 +126,8 @@ jobs:
 
           version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
           dist = Path("dist")
-          wheels = sorted(dist.glob("reviewgate_mcp-*.whl"))
-          sdists = sorted(dist.glob("reviewgate_mcp-*.tar.gz"))
+          wheels = sorted(dist.glob("reviewgate_ios_mcp-*.whl"))
+          sdists = sorted(dist.glob("reviewgate_ios_mcp-*.tar.gz"))
           if len(wheels) != 1 or len(sdists) != 1:
               raise SystemExit(f"Expected 1 wheel and 1 sdist in dist/, found {wheels} and {sdists}")
 
@@ -143,8 +143,8 @@ jobs:
               if len(meta_entries) != 1:
                   raise SystemExit(f"Expected 1 METADATA entry in wheel, found {meta_entries}")
               meta = zf.read(meta_entries[0]).decode("utf-8")
-              if "Name: reviewgate-mcp\n" not in meta:
-                  raise SystemExit("Wheel METADATA missing Name: reviewgate-mcp")
+              if "Name: reviewgate-ios-mcp\n" not in meta:
+                  raise SystemExit("Wheel METADATA missing Name: reviewgate-ios-mcp")
               if f"Version: {version}\n" not in meta:
                   raise SystemExit(f"Wheel METADATA missing Version: {version}")
               if marker not in meta:
@@ -155,8 +155,8 @@ jobs:
               if len(pkg_infos) != 1:
                   raise SystemExit(f"Expected 1 PKG-INFO in sdist, found {len(pkg_infos)}")
               pkg_info = tf.extractfile(pkg_infos[0]).read().decode("utf-8")
-              if "Name: reviewgate-mcp\n" not in pkg_info:
-                  raise SystemExit("sdist PKG-INFO missing Name: reviewgate-mcp")
+              if "Name: reviewgate-ios-mcp\n" not in pkg_info:
+                  raise SystemExit("sdist PKG-INFO missing Name: reviewgate-ios-mcp")
               if f"Version: {version}\n" not in pkg_info:
                   raise SystemExit(f"sdist PKG-INFO missing Version: {version}")
               if marker not in pkg_info:
@@ -279,7 +279,7 @@ jobs:
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reviewgate-mcp-dist
+          name: reviewgate-ios-mcp-dist
           path: dist/*
           if-no-files-found: error
           retention-days: 7
@@ -292,7 +292,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/p/reviewgate-mcp
+      url: https://pypi.org/p/reviewgate-ios-mcp
     permissions:
       id-token: write
       contents: none
@@ -300,7 +300,7 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: reviewgate-mcp-dist
+          name: reviewgate-ios-mcp-dist
           path: dist
           digest-mismatch: error
 
@@ -351,10 +351,10 @@ jobs:
           if not re.fullmatch(r"[0-9A-Za-z._+-]+", version):
               raise SystemExit(f"Invalid version format in server.json: {version!r}")
 
-          url = f"https://pypi.org/pypi/reviewgate-mcp/{version}/json"
+          url = f"https://pypi.org/pypi/reviewgate-ios-mcp/{version}/json"
           marker = "<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->"
-          expected_wheel = f"reviewgate_mcp-{version}-py3-none-any.whl"
-          expected_sdist = f"reviewgate_mcp-{version}.tar.gz"
+          expected_wheel = f"reviewgate_ios_mcp-{version}-py3-none-any.whl"
+          expected_sdist = f"reviewgate_ios_mcp-{version}.tar.gz"
 
           start = time.monotonic()
           deadline = start + 90.0
@@ -392,7 +392,7 @@ jobs:
                           if info_version == version and marker in desc and has_wheel and has_sdist:
                               elapsed = time.monotonic() - start
                               print(
-                                  f"[OK] PyPI live for reviewgate-mcp=={version} (wheel+sdist non-yanked, "
+                                  f"[OK] PyPI live for reviewgate-ios-mcp=={version} (wheel+sdist non-yanked, "
                                   f"mcp-name marker verified) in {elapsed:.1f}s (attempt {attempt})"
                               )
                               raise SystemExit(0)

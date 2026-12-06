@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "reviewgate-mcp"
+name = "reviewgate-ios-mcp"
 version = "0.1.0"
 description = "App Store Pre-Submission iOS Simulator & Privacy Audit CLI + MCP Server for Coding Agents"
 readme = "README.md"
