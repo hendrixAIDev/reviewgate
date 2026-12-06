@@ -22,11 +22,14 @@ ReviewGate gives indie iOS developers and coding agents (Claude Code, Codex, Cur
 - **Optional:** `mitmproxy` (`mitmdump`) on `PATH` for pre-ATT cold-launch MITM network capture
 
 ```bash
-# Recommended (uv)
-uv tool install git+https://github.com/hendrixAIDev/reviewgate.git
+# Recommended (uv from PyPI)
+uv tool install reviewgate-ios-mcp
 
-# Or via pipx
-pipx install git+https://github.com/hendrixAIDev/reviewgate.git
+# Or via pipx from PyPI
+pipx install reviewgate-ios-mcp
+
+# Or directly from GitHub main
+uv tool install git+https://github.com/hendrixAIDev/reviewgate.git
 ```
 
 ---
@@ -74,7 +77,20 @@ Exit codes:
 
 ### Local Only (MIT Open-Source — No API Key Required)
 
-Add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables:
+Add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "reviewgate": {
+      "command": "uvx",
+      "args": ["--from", "reviewgate-ios-mcp", "reviewgate", "mcp"]
+    }
+  }
+}
+```
+
+Or using the installed `reviewgate` binary (`uv tool install reviewgate-ios-mcp`):
 
 ```json
 {
