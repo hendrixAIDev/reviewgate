@@ -1,32 +1,74 @@
-"""ReviewGate CLI (`reviewgate check <path-to-.app>`, `reviewgate mcp`, `reviewgate build-hook`)."""
+"""ReviewGate CLI (`reviewgate check <path-to-.app>`, `reviewgate billing ...`, `reviewgate mcp`, `reviewgate build-hook`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
-from . import DEFAULT_REVIEWGATE_API_URL, resolve_api_url
+from . import DEFAULT_REVIEWGATE_API_URL
+from .billing_client import (
+    BillingApiError,
+    claim_trial_key,
+    create_agent_payment_link,
+    get_billing_status,
+    redeem_pending_checkouts,
+    resolve_api_key_for_verdict,
+)
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .simulator_runner import run_bundle_audit
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    effective_api_key = args.api_key or os.environ.get("REVIEWGATE_API_KEY")
-    effective_api_url = resolve_api_url(args.api_url, effective_api_key)
-    report = run_bundle_audit(
-        app_bundle=Path(args.app_bundle),
-        app_name=args.name,
-        output_dir=Path(args.output_dir) if args.output_dir else None,
-        repo_root=Path(args.repo) if args.repo else None,
-        mitm_seconds=args.mitm_seconds,
-        explore_tabs=args.explore_tabs,
-        api_url=effective_api_url,
-        api_key=effective_api_key,
-        provider_override=args.provider,
+    include_cloud = False if args.local_only else None
+    primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
+        explicit_api_key=args.api_key,
+        explicit_api_url=args.api_url,
+        include_cloud_verdict=include_cloud,
     )
+    if key_meta.get("auto_redeemed") and not args.json:
+        info = key_meta.get("auto_redeemed_checkout") or {}
+        print(
+            f"[ReviewGate] Automatically activated paid {info.get('plan', 'paid')} key "
+            f"({info.get('key_preview', '****')}) from ~/.reviewgate/credentials.json"
+        )
+
+    try:
+        report = run_bundle_audit(
+            app_bundle=Path(args.app_bundle),
+            app_name=args.name,
+            output_dir=Path(args.output_dir) if args.output_dir else None,
+            repo_root=Path(args.repo) if args.repo else None,
+            mitm_seconds=args.mitm_seconds,
+            explore_tabs=args.explore_tabs,
+            api_url=effective_api_url,
+            api_key=primary_key,
+            fallback_api_key=fallback_key,
+            provider_override=args.provider,
+        )
+    except BillingApiError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "error": exc.error_code,
+                        "status_code": exc.status_code,
+                        "message": str(exc),
+                        "detail": exc.detail,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"\n[ReviewGate Cloud Verdict Error (HTTP {exc.status_code})]: {exc}", file=sys.stderr)
+            print(
+                "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
+                "and automatically activate your paid key with zero copy-paste.",
+                file=sys.stderr,
+            )
+        return 4
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -60,8 +102,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 print(f"\n--- Agent Fix Prompt ---\n{verdict['agent_fix_prompt']}")
         else:
             print(
-                f"\nLocal static/MITM/heuristic summary (set REVIEWGATE_API_KEY or pass --api-url "
-                f"to run Cloud Verdict API at {DEFAULT_REVIEWGATE_API_URL}):"
+                f"\nLocal static/MITM/heuristic summary (run `reviewgate billing trial` or set REVIEWGATE_API_KEY "
+                f"to enable Cloud Verdict API at {DEFAULT_REVIEWGATE_API_URL}):"
             )
             for f in report["static_manifest"].get("summary_findings", []):
                 print(f"  - {f}")
@@ -81,6 +123,101 @@ def _cmd_check(args: argparse.Namespace) -> int:
         net_cov = str(report.get("mitm_privacy", {}).get("network_coverage") or "").upper()
         if vis_comp.get("is_complete") is False or net_cov == "UNKNOWN":
             return 3
+    return 0
+
+
+def _cmd_billing_trial(args: argparse.Namespace) -> int:
+    try:
+        res = claim_trial_key(owner=args.owner, api_url=args.api_url, force=args.force)
+    except BillingApiError as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "error": exc.error_code, "message": str(exc)}, indent=2))
+        else:
+            print(f"Error claiming free trial: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        status = res.get("status")
+        if status == "activated":
+            print(
+                f"Activated 3-run free trial key ({res.get('key_preview')}) in {res.get('credentials_path')}. "
+                f"Remaining runs: {res.get('quota_remaining')}/{res.get('quota_limit')}."
+            )
+        elif status == "existing_paid_key_preserved":
+            print(f"Kept existing paid key ({res.get('key_preview')}, tier={res.get('tier')}). Use --force to overwrite.")
+        else:
+            print(res.get("message") or json.dumps(res))
+    return 0 if res.get("status") in ("activated", "existing_paid_key_preserved") else 1
+
+
+def _cmd_billing_checkout(args: argparse.Namespace) -> int:
+    try:
+        res = create_agent_payment_link(plan=args.plan, api_url=args.api_url, sandbox=args.sandbox)
+    except (ValueError, BillingApiError) as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "message": str(exc)}, indent=2))
+        else:
+            print(f"Error creating payment link: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Plan:         {res['plan']} ({res['amount_display']})")
+        print(f"Checkout URL: {res['checkout_url']}")
+        print(f"Session ID:   {res['session_id']}")
+        print("After paying, run `reviewgate billing activate --wait 60` or re-run `reviewgate check` — no API-key copy-paste required.")
+    return 0
+
+
+def _cmd_billing_activate(args: argparse.Namespace) -> int:
+    try:
+        res = redeem_pending_checkouts(
+            session_id=args.session_id or "",
+            wait_seconds=args.wait,
+            api_url=args.api_url,
+        )
+    except BillingApiError as exc:
+        if args.json:
+            print(json.dumps({"status": "error", "error": exc.error_code, "message": str(exc)}, indent=2))
+        else:
+            print(f"Error activating paid key: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        if res.get("status") == "activated":
+            print(
+                f"Activated paid key ({res.get('key_preview')}, tier={res.get('tier')}, "
+                f"quota={res.get('quota_remaining')}/{res.get('quota_limit')}) in {res.get('credentials_path')}."
+            )
+        else:
+            print(f"Status: {res.get('status')} (pending={res.get('pending_count', 0)})")
+    return 0 if res.get("status") == "activated" else 1
+
+
+def _cmd_billing_status(args: argparse.Namespace) -> int:
+    res = get_billing_status(api_url=args.api_url, reveal_key=args.reveal)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Configured:        {res['configured']}")
+        print(f"Key Source:        {res['key_source']}")
+        print(f"Tier:              {res.get('tier') or 'none'}")
+        print(f"Key Preview:       {res.get('key_preview') or 'none'}")
+        if args.reveal and res.get("api_key"):
+            print(f"API Key (raw):     {res['api_key']}")
+        print(f"API URL:           {res['api_url']}")
+        print(f"Credentials File:  {res['credentials_path']}")
+        print(f"Pending Checkouts: {res['pending_checkouts_count']}")
+        if isinstance(res.get("quota"), dict):
+            q = res["quota"]
+            print(f"Quota:             {q.get('remaining')}/{q.get('free_quota_limit')} remaining (used={q.get('runs_used')})")
+        elif isinstance(res.get("quota_error"), dict):
+            print(f"Quota Lookup Err:  {res['quota_error'].get('message')}")
     return 0
 
 
@@ -116,13 +253,44 @@ def main(argv=None) -> int:
         default=None,
         help=(
             f"Verdict API base URL (defaults to {DEFAULT_REVIEWGATE_API_URL} when "
-            "--api-key / REVIEWGATE_API_KEY is set; omit key for local-only mode)"
+            "--api-key / REVIEWGATE_API_KEY / ~/.reviewgate/credentials.json is set)"
         ),
     )
     p_check.add_argument("--api-key", default=None, help="ReviewGate API key (or set REVIEWGATE_API_KEY)")
+    p_check.add_argument("--local-only", action="store_true", help="Force 100%% local-only mode even if an API key is configured")
     p_check.add_argument("--provider", default=None, help="Optional VLM provider override")
     p_check.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     p_check.set_defaults(func=_cmd_check)
+
+    p_billing = sub.add_parser("billing", help="Zero-copy-paste free trial & Stripe / Apple Pay key management")
+    b_sub = p_billing.add_subparsers(dest="billing_command", required=True)
+
+    p_b_trial = b_sub.add_parser("trial", help="Claim a 3-run free trial key into ~/.reviewgate/credentials.json")
+    p_b_trial.add_argument("--owner", default="cli-user", help="Owner label for the trial key")
+    p_b_trial.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_b_trial.add_argument("--force", action="store_true", help="Allow overwriting an existing paid key in the local vault")
+    p_b_trial.add_argument("--json", action="store_true", help="Print JSON output")
+    p_b_trial.set_defaults(func=_cmd_billing_trial)
+
+    p_b_co = b_sub.add_parser("checkout", help="Create a clickable Stripe / Apple Pay checkout link")
+    p_b_co.add_argument("--plan", choices=["single_run", "indie_pro"], default="single_run", help="Billing plan")
+    p_b_co.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_b_co.add_argument("--sandbox", action="store_true", help="Create a Stripe sandbox test checkout session")
+    p_b_co.add_argument("--json", action="store_true", help="Print JSON output")
+    p_b_co.set_defaults(func=_cmd_billing_checkout)
+
+    p_b_act = b_sub.add_parser("activate", help="Redeem a paid checkout session into ~/.reviewgate/credentials.json")
+    p_b_act.add_argument("--session-id", default="", help="Optional specific Stripe session_id to redeem")
+    p_b_act.add_argument("--wait", type=int, default=30, help="Seconds to poll for payment completion (0-120)")
+    p_b_act.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_b_act.add_argument("--json", action="store_true", help="Print JSON output")
+    p_b_act.set_defaults(func=_cmd_billing_activate)
+
+    p_b_st = b_sub.add_parser("status", help="Show active tier, masked key preview, and remaining quota")
+    p_b_st.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_b_st.add_argument("--reveal", action="store_true", help="Reveal raw API key in terminal output")
+    p_b_st.add_argument("--json", action="store_true", help="Print JSON output")
+    p_b_st.set_defaults(func=_cmd_billing_status)
 
     p_mcp = sub.add_parser("mcp", help="Start the ReviewGate MCP stdio server")
     p_mcp.set_defaults(func=_cmd_mcp)

@@ -46,7 +46,7 @@ reviewgate build-hook
 reviewgate check /path/to/MyApp.app --explore-tabs
 ```
 
-### 2. Optional Cloud Guideline Verdict & Agent Fix Prompt (3 Free Trial Runs)
+### 2. Optional Cloud Guideline Verdict & Zero-Copy-Paste Agentic Checkout (3 Free Runs)
 
 Local simulator captures, static Mach-O/PrivacyInfo scans, and pre-ATT MITM probing are 100% free and MIT open-source. If you also want Guideline-indexed VLM verdicts and generated `agent_fix_prompt` output:
 
@@ -55,21 +55,31 @@ Local simulator captures, static Mach-O/PrivacyInfo scans, and pre-ATT MITM prob
 - **Indie Pro:** `$29 / month` (500 monthly audits)
 - Full pricing & checkout: **https://reviewgate-4in.pages.dev/#pricing**
 
-```bash
-# Mint a free 3-run trial key (no credit card required)
-curl -s -X POST https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/v1/trial-keys \
-  -H 'Content-Type: application/json' \
-  -d '{"owner":"my-handle"}'
+**Zero-copy-paste billing via CLI (stores key securely in `~/.reviewgate/credentials.json` with `0600` permissions):**
 
-# Export your key — ReviewGate automatically routes to the hosted Cloud Verdict API
-export REVIEWGATE_API_KEY="rg_trial_..."
+```bash
+# Claim 3 free cloud runs (no credit card, no env var copy-paste)
+reviewgate billing trial
+
+# Run audit (automatically uses ~/.reviewgate/credentials.json; pass --local-only to stay 100% local)
 reviewgate check /path/to/MyApp.app --explore-tabs
+
+# Need more runs? Generate a clickable Stripe / Apple Pay link right in your terminal
+reviewgate billing checkout --plan single_run   # or --plan indie_pro
+
+# Once paid on phone or browser, ReviewGate activates your paid key automatically on the next check
+# (or activate explicitly):
+reviewgate billing activate --wait 60
+reviewgate billing status
 ```
+
+*(You can still export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
 
 Exit codes:
 - `0` — `PASS` or `QUALITY_WARNING` (no hard blockers)
 - `2` — `REJECTION_RISK` (hard App Store rejection blocker found)
 - `3` — `INCOMPLETE_AUDIT` or `BUILD_ENTITLEMENT_ERROR`
+- `4` — Cloud Verdict authentication or quota error (`401`/`402`/`403`)
 
 ---
 
@@ -105,9 +115,16 @@ Or using the installed `reviewgate` binary (`uv tool install reviewgate-ios-mcp`
 
 > **Note on inherited shell variables:** If `REVIEWGATE_API_KEY` or `REVIEWGATE_API_URL` is already exported in your parent shell environment, the MCP subprocess inherits it and activates cloud routing unless you unset those variables first.
 
-### Optional: Enable Hosted Cloud Verdict API via MCP
+### Optional: Zero-Copy-Paste Cloud Verdicts & In-Chat Apple Pay via MCP
 
-Set `REVIEWGATE_API_KEY` in `env` — ReviewGate automatically selects the hosted Cloud Verdict API when a key is present (do **not** set `REVIEWGATE_API_URL` manually unless targeting a custom self-hosted endpoint, as setting `REVIEWGATE_API_URL` activates cloud routing even without a key):
+Coding agents (Claude Code, Codex, Cursor) can activate Cloud Verdicts **directly inside chat** with zero API-key copy-paste and zero raw secret exposure in LLM chat logs:
+
+1. Call `claim_free_trial()` — mints 3 free runs and stores the key in `~/.reviewgate/credentials.json` (`0600`), returning only a masked preview.
+2. When quota hits `402 quota_exceeded`, call `create_payment_link(plan="single_run" | "indie_pro")` — returns a clickable Stripe / Apple Pay link right in chat.
+3. As soon as you pay on your phone or browser, call `activate_paid_key()` **or simply tell your agent to continue / re-run `live_simulator_audit()`** — ReviewGate automatically redeems and activates the paid key into `~/.reviewgate/credentials.json` (`0600`)!
+4. Privacy guarantee: pass `include_cloud_verdict=false` to `live_simulator_audit` to force 100% local-only execution even when a key is stored in `~/.reviewgate/credentials.json`.
+
+You can also pass `REVIEWGATE_API_KEY` directly in `env` for headless/CI setups:
 
 ```json
 {
@@ -125,8 +142,12 @@ Set `REVIEWGATE_API_KEY` in `env` — ReviewGate automatically selects the hoste
 
 Exposed MCP tools:
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
-- `live_simulator_audit(app_bundle_path, ...)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, and optional Cloud Verdict API check.
+- `live_simulator_audit(app_bundle_path, ..., include_cloud_verdict?)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, automatic pending-checkout redemption, and optional Cloud Verdict API check.
 - `get_saved_audit(app_name, output_dir?)` — Retrieve previously saved JSON audit reports.
+- `claim_free_trial(owner?, api_url?)` — Claim 3 free cloud runs into `~/.reviewgate/credentials.json` (`0600`) without exposing the raw key.
+- `create_payment_link(plan?, api_url?, sandbox?)` — Generate a clickable Stripe / Apple Pay checkout link (`single_run` or `indie_pro`) bound to a local high-entropy nonce.
+- `activate_paid_key(session_id?, wait_seconds?, api_url?)` — Poll and redeem a paid checkout session into `~/.reviewgate/credentials.json` (`0600`) with masked output only.
+- `get_billing_status(api_url?)` — Inspect active tier, masked key preview, remaining cloud quota, and pending checkouts.
 
 ---
 

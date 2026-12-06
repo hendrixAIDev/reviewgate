@@ -1,22 +1,132 @@
-"""ReviewGate MCP Server exposing `static_manifest_audit`, `live_simulator_audit`, and `get_saved_audit`."""
+"""ReviewGate MCP Server exposing audit tools and zero-copy-paste Agentic Stripe Checkout tools."""
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
 
-from . import resolve_api_url
+from .billing_client import (
+    AGENT_UPGRADE_HINT,
+    BillingApiError,
+    _collect_vault_secrets,
+    claim_trial_key,
+    create_agent_payment_link,
+    get_billing_status as _get_billing_status,
+    read_vault,
+    redact_sensitive_text,
+    redeem_pending_checkouts,
+    resolve_api_key_for_verdict,
+    safe_error_message,
+)
 from .privacy_storekit_rules import run_static_bundle_audit
 from .simulator_runner import run_bundle_audit
 
 mcp = FastMCP("reviewgate-mcp")
+
+_VERDICT_ALLOWLIST_KEYS = (
+    "verdict_id",
+    "rulebook_version",
+    "app_name",
+    "bundle_id",
+    "audit_mode",
+    "overall_status",
+    "provider_used",
+    "model_version",
+    "hard_rejection_risks",
+    "quality_warnings",
+    "build_environment_errors",
+    "audit_completeness_errors",
+    "observed_content_domains",
+    "vlm_summary",
+    "agent_fix_prompt",
+    "quota",
+    "latency_ms",
+)
+
+_FINDING_ALLOWLIST_KEYS = (
+    "guideline",
+    "category",
+    "severity",
+    "title",
+    "evidence",
+    "affected_viewports",
+    "source",
+    "fix_hint",
+)
+
+_QUOTA_ALLOWLIST_KEYS = (
+    "api_key_tier",
+    "tier",
+    "is_renewable",
+    "current_period_end",
+    "runs_used",
+    "free_quota_limit",
+    "remaining",
+)
+
+
+def _known_secrets_for_redaction(extra: List[Optional[str]] | None = None) -> List[str]:
+    secrets_list: List[str] = [s for s in (extra or []) if isinstance(s, str) and s.strip()]
+    try:
+        secrets_list.extend(_collect_vault_secrets(read_vault()))
+    except Exception:
+        pass
+    return secrets_list
+
+
+def _redact_recursive(value: Any, known_secrets: List[str]) -> Any:
+    """Recursively redact BOTH dictionary keys and string values against known secrets & token patterns (M1)."""
+    if isinstance(value, str):
+        return redact_sensitive_text(value, known_secrets)
+    if isinstance(value, list):
+        return [_redact_recursive(item, known_secrets) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact_sensitive_text(str(k), known_secrets): _redact_recursive(v, known_secrets)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _sanitize_finding_list(items: Any, known_secrets: List[str]) -> List[Dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        clean: Dict[str, Any] = {}
+        for fk in _FINDING_ALLOWLIST_KEYS:
+            if fk in item:
+                clean[fk] = _redact_recursive(item[fk], known_secrets)
+        out.append(clean)
+    return out
+
+
+def _sanitize_verdict_for_mcp(verdict: Any, known_secrets: List[str]) -> Any:
+    if not isinstance(verdict, dict):
+        return None
+    filtered: Dict[str, Any] = {}
+    for k in _VERDICT_ALLOWLIST_KEYS:
+        if k not in verdict:
+            continue
+        if k in ("hard_rejection_risks", "quality_warnings", "build_environment_errors", "audit_completeness_errors"):
+            filtered[k] = _sanitize_finding_list(verdict[k], known_secrets)
+        elif k == "quota" and isinstance(verdict[k], dict):
+            filtered[k] = {
+                qk: _redact_recursive(verdict[k][qk], known_secrets)
+                for qk in _QUOTA_ALLOWLIST_KEYS
+                if qk in verdict[k]
+            }
+        else:
+            filtered[k] = _redact_recursive(verdict[k], known_secrets)
+    return filtered
 
 
 @mcp.tool()
@@ -39,6 +149,7 @@ def live_simulator_audit(
     app_name: Optional[str] = None,
     api_url: Optional[str] = None,
     api_key: Optional[str] = None,
+    include_cloud_verdict: Optional[bool] = None,
     explore_tabs: bool = True,
     mitm_seconds: int = 20,
     repo_path: Optional[str] = None,
@@ -49,21 +160,61 @@ def live_simulator_audit(
       1) Pre-ATT MITM outbound network & PrivacyInfo.xcprivacy diff (Guideline 5.1.1 / 5.1.2)
       2) 3-device (iPhone SE, iPhone 16 Pro Max, iPad Air) x Light/Dark x 200% Dynamic Type capture
       3) Optional shallow TabBar/Settings/Paywall exploration (<=35s)
-      4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING + agent_fix_prompt
+      4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING + agent_fix_prompt.
+
+    Zero-copy-paste billing:
+      - Automatically redeems any newly paid checkout from ~/.reviewgate/credentials.json before calling Cloud Verdict.
+      - Set include_cloud_verdict=False to guarantee 100% local-only execution even if a key is stored.
+      - If Cloud Verdict returns 402 quota_exceeded, call create_payment_link(plan='single_run' or 'indie_pro'),
+        share the clickable Stripe/Apple Pay link in chat, and re-run live_simulator_audit once paid.
     """
-    effective_api_key = api_key or os.environ.get("REVIEWGATE_API_KEY")
-    effective_api_url = resolve_api_url(api_url, effective_api_key)
-    res = run_bundle_audit(
-        app_bundle=Path(app_bundle_path),
-        app_name=app_name,
-        output_dir=Path(output_dir) if output_dir else None,
-        repo_root=Path(repo_path) if repo_path else None,
-        mitm_seconds=mitm_seconds,
-        explore_tabs=explore_tabs,
-        api_url=effective_api_url,
-        api_key=effective_api_key,
-    )
-    return json.dumps({
+    try:
+        primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
+            explicit_api_key=api_key,
+            explicit_api_url=api_url,
+            include_cloud_verdict=include_cloud_verdict,
+        )
+    except ValueError:
+        return json.dumps(
+            {
+                "error": "invalid_api_url",
+                "status_code": 400,
+                "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    known_secrets = _known_secrets_for_redaction([api_key, primary_key, fallback_key])
+    try:
+        res = run_bundle_audit(
+            app_bundle=Path(app_bundle_path),
+            app_name=app_name,
+            output_dir=Path(output_dir) if output_dir else None,
+            repo_root=Path(repo_path) if repo_path else None,
+            mitm_seconds=mitm_seconds,
+            explore_tabs=explore_tabs,
+            api_url=effective_api_url,
+            api_key=primary_key,
+            fallback_api_key=fallback_key,
+        )
+    except BillingApiError as exc:
+        return json.dumps(
+            {
+                "error": exc.error_code,
+                "status_code": exc.status_code,
+                "message": redact_sensitive_text(
+                    safe_error_message(exc.error_code, "Cloud Verdict request failed."),
+                    known_secrets,
+                ),
+                "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+                "billing_meta": key_meta,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    out = {
         "app_name": res["app_name"],
         "bundle_id": res["bundle_id"],
         "elapsed_sec": res["elapsed_sec"],
@@ -73,8 +224,11 @@ def live_simulator_audit(
         "undeclared_tracker_hosts": res["mitm_privacy"].get("undeclared_tracker_hosts", []),
         "observed_content_domains": res["mitm_privacy"].get("observed_content_domains", []),
         "static_summary_findings": res["static_manifest"].get("summary_findings", []),
-        "verdict": res.get("verdict"),
-    }, indent=2, ensure_ascii=False)
+        "verdict": _sanitize_verdict_for_mcp(res.get("verdict"), known_secrets),
+    }
+    if key_meta.get("auto_redeemed"):
+        out["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
+    return json.dumps(out, indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -85,6 +239,130 @@ def get_saved_audit(app_name: str, output_dir: Optional[str] = None) -> str:
     if not p.exists():
         return json.dumps({"error": f"No report found at {p}"})
     return p.read_text(encoding="utf-8")
+
+
+@mcp.tool()
+def claim_free_trial(owner: str = "mcp-agent", api_url: Optional[str] = None) -> str:
+    """
+    Claim a 3-run free ReviewGate Cloud Verdict trial key (no credit card required) and save it
+    securely into ~/.reviewgate/credentials.json (0600). Never overwrites an active paid key and
+    never exposes the raw API key in chat logs.
+    """
+    known_secrets = _known_secrets_for_redaction()
+    try:
+        res = claim_trial_key(owner=owner, api_url=api_url)
+    except ValueError:
+        res = {
+            "status": "error",
+            "error": "invalid_api_url",
+            "status_code": 400,
+            "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+        }
+    except BillingApiError as exc:
+        res = {
+            "status": "error",
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
+            "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+        }
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def create_payment_link(
+    plan: str = "single_run",
+    api_url: Optional[str] = None,
+    sandbox: bool = False,
+) -> str:
+    """
+    Generate a clickable Stripe / Apple Pay Checkout link right in chat with zero API-key copy-paste.
+    Plans:
+      - 'single_run': $3.90 one-time credit (1 Cloud Verdict run)
+      - 'indie_pro': $29.00/month subscription (500 monthly Cloud Verdict runs)
+
+    Share the returned `checkout_url` with the user. As soon as they pay on phone or browser, call
+    `activate_paid_key()` OR simply re-run `live_simulator_audit()` to activate the paid key automatically.
+    """
+    known_secrets = _known_secrets_for_redaction()
+    try:
+        res = create_agent_payment_link(plan=plan, api_url=api_url, sandbox=sandbox)
+    except ValueError as exc:
+        msg = "Invalid plan; expected one of: single_run, indie_pro." if "plan" in str(exc).lower() else (
+            "Invalid API URL; must be an https:// URL (or loopback http:// for local testing)."
+        )
+        res = {
+            "status": "error",
+            "error": "invalid_plan" if "plan" in str(exc).lower() else "invalid_api_url",
+            "status_code": 400,
+            "message": msg,
+        }
+    except BillingApiError as exc:
+        res = {
+            "status": "error",
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
+        }
+        if exc.retry_after is not None:
+            res["retry_after_seconds"] = exc.retry_after
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def activate_paid_key(
+    session_id: str = "",
+    wait_seconds: int = 30,
+    api_url: Optional[str] = None,
+) -> str:
+    """
+    Poll and redeem a paid agent checkout session created by `create_payment_link()`.
+    Saves the paid API key directly into ~/.reviewgate/credentials.json (0600) and returns ONLY
+    a masked preview + quota info (never leaks raw API keys into chat transcripts).
+    """
+    known_secrets = _known_secrets_for_redaction()
+    try:
+        res = redeem_pending_checkouts(
+            session_id=session_id,
+            wait_seconds=wait_seconds,
+            api_url=api_url,
+        )
+    except ValueError:
+        res = {
+            "status": "error",
+            "error": "invalid_api_url",
+            "status_code": 400,
+            "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+        }
+    except BillingApiError as exc:
+        res = {
+            "status": "error",
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
+        }
+    known_secrets = _known_secrets_for_redaction(known_secrets)
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_billing_status(api_url: Optional[str] = None) -> str:
+    """
+    Inspect current ReviewGate billing tier, remaining cloud verdict quota, and pending checkouts.
+    Automatically activates any paid pending checkout first; always masks API keys.
+    """
+    known_secrets = _known_secrets_for_redaction()
+    try:
+        res = _get_billing_status(api_url=api_url, reveal_key=False)
+    except ValueError:
+        res = {
+            "status": "error",
+            "error": "invalid_api_url",
+            "status_code": 400,
+            "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+        }
+    known_secrets = _known_secrets_for_redaction(known_secrets)
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
 def run_mcp_server() -> None:

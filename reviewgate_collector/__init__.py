@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_REVIEWGATE_API_URL = "https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev"
 

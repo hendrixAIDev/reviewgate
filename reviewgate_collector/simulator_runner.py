@@ -24,6 +24,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from .billing_client import (
+    AGENT_UPGRADE_HINT,
+    BillingApiError,
+    mark_vault_key_exhausted,
+    normalize_issuer_origin,
+    redact_sensitive_text,
+    safe_error_message,
+)
 from .navigator import explore_additional_screens
 from .privacy_storekit_rules import evaluate_live_network_privacy, run_static_bundle_audit
 from .proxy_hook.builder import detect_developer_dir, ensure_proxy_hook_dylib
@@ -555,10 +563,14 @@ def submit_to_verdict_api(
     api_url: str,
     report: Dict[str, Any],
     api_key: Optional[str] = None,
+    fallback_api_key: Optional[str] = None,
     provider_override: Optional[str] = None,
     timeout_sec: float = 300.0,
 ) -> Dict[str, Any]:
-    """POST collected contact sheet + network + static + crash telemetry to verdict-api."""
+    """POST collected contact sheet + network + static + crash telemetry to verdict-api.
+
+    Automatically retries with `fallback_api_key` if the primary key hits a `402` or `429` quota error.
+    """
     contact_sheet_path = report.get("visual_matrix", {}).get("contact_sheet")
     contact_sheet_b64 = None
     if contact_sheet_path and Path(contact_sheet_path).exists():
@@ -591,16 +603,88 @@ def submit_to_verdict_api(
         "provider_override": provider_override,
     }
 
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["X-API-Key"] = api_key
+    issuer_origin = normalize_issuer_origin(api_url)
+    endpoint = f"{issuer_origin}/v1/verdict"
 
-    endpoint = api_url.rstrip("/")
-    if not endpoint.endswith("/v1/verdict"):
-        endpoint = f"{endpoint}/v1/verdict"
+    def _post_with_key(client: httpx.Client, key: Optional[str]) -> httpx.Response:
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["X-API-Key"] = key
+        return client.post(endpoint, headers=headers, json=payload)
 
-    with httpx.Client(timeout=timeout_sec) as client:
-        resp = client.post(endpoint, headers=headers, json=payload)
+    def _extract_period_end(response: httpx.Response) -> Optional[int]:
+        try:
+            body = response.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        detail = body.get("detail") if isinstance(body.get("detail"), dict) else {}
+        quota = detail.get("quota") if isinstance(detail.get("quota"), dict) else {}
+        cand = detail.get("current_period_end")
+        if cand is None:
+            cand = quota.get("current_period_end")
+        return int(cand) if isinstance(cand, (int, float)) and int(cand) > 0 else None
+
+    # H3: Disable automatic redirects so X-API-Key can NEVER be forwarded to a different origin!
+    with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
+        resp = _post_with_key(client, api_key)
+        if 300 <= resp.status_code < 400:
+            raise BillingApiError(
+                safe_error_message("cross_origin_redirect"),
+                status_code=resp.status_code,
+                error_code="cross_origin_redirect",
+            )
+        if resp.status_code in (402, 429):
+            if api_key and resp.status_code == 402:
+                try:
+                    mark_vault_key_exhausted(
+                        api_key,
+                        issuer_origin,
+                        current_period_end=_extract_period_end(resp),
+                    )
+                except Exception:
+                    pass
+            if fallback_api_key and fallback_api_key != api_key:
+                resp = _post_with_key(client, fallback_api_key)
+                if 300 <= resp.status_code < 400:
+                    raise BillingApiError(
+                        safe_error_message("cross_origin_redirect"),
+                        status_code=resp.status_code,
+                        error_code="cross_origin_redirect",
+                    )
+                if resp.status_code == 402:
+                    try:
+                        mark_vault_key_exhausted(
+                            fallback_api_key,
+                            issuer_origin,
+                            current_period_end=_extract_period_end(resp),
+                        )
+                    except Exception:
+                        pass
+
+        if resp.status_code in (401, 402, 403, 429):
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            detail = body.get("detail") if isinstance(body, dict) and isinstance(body.get("detail"), dict) else {}
+            raw_code = str(detail.get("error") or "").strip()
+            err_code = raw_code if raw_code in (
+                "unauthorized",
+                "quota_exceeded",
+                "api_key_revoked",
+                "sandbox_key_not_allowed_for_live_vlm",
+                "rate_limit_exceeded",
+            ) else f"http_{resp.status_code}"
+            msg = f"{safe_error_message(err_code, f'Verdict API rejected request (HTTP {resp.status_code}).')} {AGENT_UPGRADE_HINT}"
+            raise BillingApiError(
+                redact_sensitive_text(msg, extra_secrets=(api_key, fallback_api_key)),
+                status_code=resp.status_code,
+                error_code=err_code,
+                detail={"error": err_code, "agent_upgrade_hint": AGENT_UPGRADE_HINT},
+            )
+
         resp.raise_for_status()
         return resp.json()
 
@@ -614,6 +698,7 @@ def run_bundle_audit(
     explore_tabs: bool = True,
     api_url: Optional[str] = None,
     api_key: Optional[str] = None,
+    fallback_api_key: Optional[str] = None,
     provider_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run full local ReviewGate collector pipeline against a pre-built `.app` bundle."""
@@ -687,15 +772,18 @@ def run_bundle_audit(
         "elapsed_sec": round(time.time() - total_t0, 2),
     }
 
+    report_path = artifact_dir / "report.json"
+    report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
+
     if api_url:
         full_report["verdict"] = submit_to_verdict_api(
             api_url=api_url,
             report=full_report,
             api_key=api_key,
+            fallback_api_key=fallback_api_key,
             provider_override=provider_override,
         )
         full_report["elapsed_sec"] = round(time.time() - total_t0, 2)
+        report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    report_path = artifact_dir / "report.json"
-    report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
     return full_report

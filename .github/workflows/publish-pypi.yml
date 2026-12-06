@@ -252,7 +252,15 @@ jobs:
                   raise SystemExit(f"MCP tools/list failed: {resp2!r}; stderr={_stderr_text()!r}")
 
               tools = sorted(t["name"] for t in resp2["result"]["tools"])
-              expected_tools = ["get_saved_audit", "live_simulator_audit", "static_manifest_audit"]
+              expected_tools = [
+                  "activate_paid_key",
+                  "claim_free_trial",
+                  "create_payment_link",
+                  "get_billing_status",
+                  "get_saved_audit",
+                  "live_simulator_audit",
+                  "static_manifest_audit",
+              ]
               if tools != expected_tools:
                   raise SystemExit(f"Unexpected MCP tools: {tools} (expected {expected_tools})")
 
