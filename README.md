@@ -4,20 +4,22 @@
 
 Live Showcase & Docs: **https://reviewgate-4in.pages.dev**
 
-ReviewGate gives indie iOS developers and coding agents (Claude Code, Codex, Cursor) automated pre-submission eyes before submitting to App Store Connect:
+ReviewGate gives indie iOS developers and coding agents (Claude Code, Codex, Cursor) automated pre-submission visibility before submitting to App Store Connect:
 
-- **3-Device × Light/Dark × 200% Dynamic Type Matrix** — Boots `iPhone SE (3rd gen)`, `iPhone 16 Pro Max`, and `iPad Air 11-inch`, captures a 6-viewport contact sheet, and safely explores read-only `UITabBarController` tabs (`--explore-tabs`).
-- **Pre-ATT MITM Network Audit (`Guideline 5.1.2`)** — Auto-compiles native `libSimProxyHook.dylib` (`DYLD_INSERT_LIBRARIES`) + `mitmdump` to catch cold-boot tracking beacons before ATT consent with zero false positives on content CDNs.
-- **Mach-O & Embedded `.appex`/`.framework` `ITMS-91053` Scanner** — Scans main binaries and embedded extensions for Required-Reason APIs vs `PrivacyInfo.xcprivacy`, `Info.plist` usage strings, StoreKit 2 / Paywall compliance, and account-deletion signals.
-- **Cloud Verdict Oracle (3 Free Runs)** — Optional Guideline-indexed VLM + deterministic verdict API (`https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev`) returning `REJECTION_RISK` vs `QUALITY_WARNING` and a ready-to-apply `agent_fix_prompt`.
+- **6-Viewport 3-Simulator Matrix (`Light / Dark / 200% Dynamic Type`)** — Boots `iPhone SE (3rd gen)`, `iPhone 16 Pro Max`, and `iPad Air 11-inch`, captures 6 sampled viewports into a contact sheet, and safely explores read-only `UITabBarController` tabs (`--explore-tabs`).
+- **Pre-ATT MITM Network Audit (`Guideline 5.1.2`)** — Auto-compiles native `libSimProxyHook.dylib` (`DYLD_INSERT_LIBRARIES`) + `mitmdump` to catch cold-boot outbound tracking beacons before ATT consent.
+- **Mach-O & Embedded `.appex`/`.framework` `ITMS-91053` Scanner** — Scans main binaries and embedded extensions for Required-Reason API gaps vs `PrivacyInfo.xcprivacy`, `Info.plist` usage strings, StoreKit 2 / Paywall compliance, and account-deletion signals.
+- **Optional Cloud Verdict Oracle (3 Free Runs)** — Optional Guideline-indexed VLM + deterministic verdict API (`https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev`) returning `REJECTION_RISK` vs `QUALITY_WARNING` and a ready-to-apply `agent_fix_prompt` (`$3.90/run` pay-as-you-go or `$29/month` Indie Pro — see [Pricing](https://reviewgate-4in.pages.dev/#pricing)).
 
 > ReviewGate strictly consumes pre-built `iphonesimulator` `.app` bundles (e.g., from Xcode DerivedData or `xcodebuild -sdk iphonesimulator`) — it never modifies your project or compiles raw git repos.
 
 ---
 
-## Install (1 Command)
+## Requirements & Install
 
-Requires **macOS + Xcode Command Line Tools + iOS Simulators** and Python 3.11+ (optional: `mitmproxy` for pre-ATT MITM capture).
+- **macOS with a full Xcode installation and iOS Simulator runtimes** (required for `live_simulator_audit` and full Mach-O `otool`/`nm`/`strings` binary scanning)
+- **Python 3.11+** (`uv` or `pipx`)
+- **Optional:** `mitmproxy` (`mitmdump`) on `PATH` for pre-ATT cold-launch MITM network capture
 
 ```bash
 # Recommended (uv)
@@ -31,7 +33,7 @@ pipx install git+https://github.com/hendrixAIDev/reviewgate.git
 
 ## Quickstart
 
-### 1. Local Simulator, Privacy & Visual Audit (No API Key Required)
+### 1. Local Simulator, Privacy & Visual Audit (MIT Open-Source — No API Key Required)
 
 ```bash
 # Build native iphonesimulator proxy hook (cached automatically on first run)
@@ -41,7 +43,14 @@ reviewgate build-hook
 reviewgate check /path/to/MyApp.app --explore-tabs
 ```
 
-### 2. Cloud Guideline Verdict & Agent Fix Prompt (3 Free Trial Runs)
+### 2. Optional Cloud Guideline Verdict & Agent Fix Prompt (3 Free Trial Runs)
+
+Local simulator captures, static Mach-O/PrivacyInfo scans, and pre-ATT MITM probing are 100% free and MIT open-source. If you also want Guideline-indexed VLM verdicts and generated `agent_fix_prompt` output:
+
+- **Free Trial:** `3` free cloud runs with no credit card required
+- **Pay-As-You-Go:** `$3.90 / run`
+- **Indie Pro:** `$29 / month` (500 monthly audits)
+- Full pricing & checkout: **https://reviewgate-4in.pages.dev/#pricing**
 
 ```bash
 # Mint a free 3-run trial key (no credit card required)
@@ -49,7 +58,7 @@ curl -s -X POST https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/v1/tri
   -H 'Content-Type: application/json' \
   -d '{"owner":"my-handle"}'
 
-# Export your key — ReviewGate automatically routes to the Cloud Verdict API
+# Export your key — ReviewGate automatically routes to the hosted Cloud Verdict API
 export REVIEWGATE_API_KEY="rg_trial_..."
 reviewgate check /path/to/MyApp.app --explore-tabs
 ```
@@ -63,7 +72,26 @@ Exit codes:
 
 ## MCP Setup (Claude Code / Codex / Cursor)
 
-Add ReviewGate to your MCP configuration (`~/.claude.json`, `.mcp.json`, or Cursor MCP settings):
+### Local Only (MIT Open-Source — No API Key Required)
+
+Add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables:
+
+```json
+{
+  "mcpServers": {
+    "reviewgate": {
+      "command": "reviewgate",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+> **Note on inherited shell variables:** If `REVIEWGATE_API_KEY` or `REVIEWGATE_API_URL` is already exported in your parent shell environment, the MCP subprocess inherits it and activates cloud routing unless you unset those variables first.
+
+### Optional: Enable Hosted Cloud Verdict API via MCP
+
+Set `REVIEWGATE_API_KEY` in `env` — ReviewGate automatically selects the hosted Cloud Verdict API when a key is present (do **not** set `REVIEWGATE_API_URL` manually unless targeting a custom self-hosted endpoint, as setting `REVIEWGATE_API_URL` activates cloud routing even without a key):
 
 ```json
 {
@@ -72,8 +100,7 @@ Add ReviewGate to your MCP configuration (`~/.claude.json`, `.mcp.json`, or Curs
       "command": "reviewgate",
       "args": ["mcp"],
       "env": {
-        "REVIEWGATE_API_KEY": "rg_trial_...",
-        "REVIEWGATE_API_URL": "https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev"
+        "REVIEWGATE_API_KEY": "rg_trial_..."
       }
     }
   }
@@ -82,8 +109,16 @@ Add ReviewGate to your MCP configuration (`~/.claude.json`, `.mcp.json`, or Curs
 
 Exposed MCP tools:
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
-- `live_simulator_audit(app_bundle_path, ...)` — Full 3-device visual matrix, pre-ATT MITM probe, safe TabBar exploration, and Cloud Verdict API check.
+- `live_simulator_audit(app_bundle_path, ...)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, and optional Cloud Verdict API check.
 - `get_saved_audit(app_name, output_dir?)` — Retrieve previously saved JSON audit reports.
+
+---
+
+## Glama MCP Listing
+
+Browse ReviewGate's tools, check its quality score, or test discovery in [MCP Inspector](https://glama.ai/mcp/inspector) on Glama:
+
+[![hendrixAIDev/reviewgate MCP server](https://glama.ai/mcp/servers/hendrixAIDev/reviewgate/badges/score.svg)](https://glama.ai/mcp/servers/hendrixAIDev/reviewgate)
 
 ---
 
@@ -104,13 +139,15 @@ We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zer
 | 9 | `joshuacleetus/RickMortyLLM` (★2) | `REJECTION_RISK` | `2.1` Cold-Boot `fatalError`; `ITMS-91053` | 0 | Real Swift crash: `LandingView.hasOpenAIKey` triggers `fatalError()` in `AppConfig` |
 | 10 | `BrunoFelalaga/penOCR` (★2) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`) | 3 | Near-invisible dark-grey Gallery/Saved tabs on black canvas; 200% alert cut off |
 
-- **10/10** failed `ITMS-91053` Required-Reason API manifests (including 1 app that forgot its embedded `Widget.appex`)
+- **10/10** flagged Required-Reason API manifest gaps consistent with `ITMS-91053` (including 1 app that forgot its embedded `CardWiseWidget.appex`)
 - **4/10** had genuine `2.1 / 4.0` hard blockers (+1 unsigned simulator CloudKit crash, transparently disclosed)
 - **7/7** running apps had visual / HIG / accessibility warnings
-- **0 false positives** across pre-ATT MITM checks on all 10 apps
+- **0** undeclared tracker hosts flagged in the captured cold-launch pre-ATT window across this 10-app cohort
 
 ---
 
 ## License
 
 MIT License — see [`LICENSE`](LICENSE).
+
+<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->
