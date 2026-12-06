@@ -1,0 +1,438 @@
+name: Publish reviewgate-mcp to PyPI and Official MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish distributions to PyPI via OIDC Trusted Publisher"
+        type: boolean
+        required: false
+        default: true
+      publish_mcp_registry:
+        description: "Also publish server.json to Official MCP Registry via GitHub OIDC after PyPI upload"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi-mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify Distributions
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.11
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - name: Verify main ref, package metadata, README mcp-name marker, and server.json schema
+        run: |
+          set -euo pipefail
+          uv run --no-project --with jsonschema python3 - << 'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          import urllib.request
+          from pathlib import Path
+
+          git_ref = os.environ.get("GITHUB_REF", "")
+          if git_ref != "refs/heads/main":
+              raise SystemExit(f"Refusing build on non-main ref: {git_ref!r} (expected 'refs/heads/main')")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject["project"]
+          pkg_name = project["name"]
+          pkg_version = project["version"]
+
+          if pkg_name != "reviewgate-mcp":
+              raise SystemExit(f"Expected pyproject.toml name 'reviewgate-mcp', got {pkg_name!r}")
+
+          readme_text = Path("README.md").read_text(encoding="utf-8")
+          marker = "<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->"
+          if not re.search(rf"(?m)^{re.escape(marker)}\s*$", readme_text):
+              raise SystemExit(f"README.md missing required marker on its own line: {marker}")
+
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          if server.get("name") != "io.github.hendrixAIDev/reviewgate":
+              raise SystemExit(f"Unexpected server.json name: {server.get('name')!r}")
+          if server.get("version") != pkg_version:
+              raise SystemExit(
+                  f"server.json version ({server.get('version')!r}) != pyproject.toml ({pkg_version!r})"
+              )
+          packages = server.get("packages") or []
+          if len(packages) != 1 or packages[0].get("registryType") != "pypi":
+              raise SystemExit(f"Unexpected server.json packages entry: {packages!r}")
+          if packages[0].get("identifier") != pkg_name:
+              raise SystemExit(
+                  f"server.json package identifier ({packages[0].get('identifier')!r}) != {pkg_name!r}"
+              )
+          if packages[0].get("version") != pkg_version:
+              raise SystemExit(
+                  f"server.json package version ({packages[0].get('version')!r}) != {pkg_version!r}"
+              )
+
+          schema_url = "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json"
+          if server.get("$schema") != schema_url:
+              raise SystemExit(f"Unexpected server.json $schema: {server.get('$schema')!r}")
+
+          import jsonschema
+
+          with urllib.request.urlopen(schema_url, timeout=20) as resp:
+              if resp.status != 200:
+                  raise SystemExit(f"Failed to fetch MCP server schema (HTTP {resp.status})")
+              schema = json.loads(resp.read().decode("utf-8"))
+
+          jsonschema.validate(instance=server, schema=schema)
+          print(f"[OK] Verified refs/heads/main, reviewgate-mcp=={pkg_version}, README marker, and 2025-12-11 server.json schema")
+          PY
+
+      - name: Build wheel and sdist
+        run: |
+          set -euo pipefail
+          uv build --out-dir dist
+          ls -la dist
+
+      - name: Verify built distributions and smoke-test interactive MCP stdio via uvx
+        run: |
+          set -euo pipefail
+          uv run --no-project python3 - << 'PY'
+          import json
+          import os
+          import selectors
+          import subprocess
+          import tarfile
+          import threading
+          import time
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          dist = Path("dist")
+          wheels = sorted(dist.glob("reviewgate_mcp-*.whl"))
+          sdists = sorted(dist.glob("reviewgate_mcp-*.tar.gz"))
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"Expected 1 wheel and 1 sdist in dist/, found {wheels} and {sdists}")
+
+          whl = wheels[0]
+          sdist = sdists[0]
+          marker = "<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->"
+
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+              if not any(n.endswith("SimProxyHook.m") for n in names):
+                  raise SystemExit("SimProxyHook.m missing from built wheel")
+              meta_entries = [n for n in names if n.endswith(".dist-info/METADATA")]
+              if len(meta_entries) != 1:
+                  raise SystemExit(f"Expected 1 METADATA entry in wheel, found {meta_entries}")
+              meta = zf.read(meta_entries[0]).decode("utf-8")
+              if "Name: reviewgate-mcp\n" not in meta:
+                  raise SystemExit("Wheel METADATA missing Name: reviewgate-mcp")
+              if f"Version: {version}\n" not in meta:
+                  raise SystemExit(f"Wheel METADATA missing Version: {version}")
+              if marker not in meta:
+                  raise SystemExit("Wheel METADATA missing mcp-name verification marker")
+
+          with tarfile.open(sdist, "r:gz") as tf:
+              pkg_infos = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")]
+              if len(pkg_infos) != 1:
+                  raise SystemExit(f"Expected 1 PKG-INFO in sdist, found {len(pkg_infos)}")
+              pkg_info = tf.extractfile(pkg_infos[0]).read().decode("utf-8")
+              if "Name: reviewgate-mcp\n" not in pkg_info:
+                  raise SystemExit("sdist PKG-INFO missing Name: reviewgate-mcp")
+              if f"Version: {version}\n" not in pkg_info:
+                  raise SystemExit(f"sdist PKG-INFO missing Version: {version}")
+              if marker not in pkg_info:
+                  raise SystemExit("sdist PKG-INFO missing mcp-name verification marker")
+
+          # Interactive sequential stdio MCP handshake: keep stdin open until tools/list (id=2) responds
+          proc = subprocess.Popen(
+              ["uvx", "--from", str(whl), "reviewgate", "mcp"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              bufsize=0,
+          )
+          if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+              raise SystemExit("Failed to open stdio pipes for MCP server subprocess")
+          stderr_chunks = []
+
+          def _drain_stderr() -> None:
+              while True:
+                  chunk = proc.stderr.read(4096)
+                  if not chunk:
+                      break
+                  stderr_chunks.append(chunk)
+
+          stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+          stderr_thread.start()
+
+          sel = selectors.DefaultSelector()
+          stdout_fd = proc.stdout.fileno()
+          sel.register(stdout_fd, selectors.EVENT_READ)
+          stdout_buf = bytearray()
+
+          def _stderr_text() -> str:
+              return b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+
+          def read_json_for_id(expected_id: int, timeout_sec: float) -> dict:
+              deadline = time.monotonic() + timeout_sec
+              while True:
+                  while b"\n" in stdout_buf:
+                      nl_idx = stdout_buf.index(b"\n")
+                      raw_line = bytes(stdout_buf[:nl_idx]).decode("utf-8", errors="replace").strip()
+                      del stdout_buf[: nl_idx + 1]
+                      if not raw_line:
+                          continue
+                      msg = json.loads(raw_line)
+                      if isinstance(msg, dict) and msg.get("id") == expected_id:
+                          return msg
+
+                  remaining = deadline - time.monotonic()
+                  if remaining <= 0:
+                      raise SystemExit(
+                          f"Timed out after {timeout_sec:.0f}s waiting for MCP response id={expected_id}; "
+                          f"stderr={_stderr_text()!r}"
+                      )
+                  events = sel.select(timeout=remaining)
+                  if not events:
+                      continue
+                  chunk = os.read(stdout_fd, 4096)
+                  if not chunk:
+                      raise SystemExit(
+                          f"MCP server closed stdout before sending id={expected_id}; "
+                          f"returncode={proc.poll()}, stderr={_stderr_text()!r}"
+                      )
+                  stdout_buf.extend(chunk)
+
+          try:
+              init_req = {
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "initialize",
+                  "params": {
+                      "protocolVersion": "2025-11-25",
+                      "capabilities": {},
+                      "clientInfo": {"name": "ci-smoke", "version": "1.0"},
+                  },
+              }
+              proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+              proc.stdin.flush()
+
+              resp1 = read_json_for_id(1, timeout_sec=30.0)
+              if "result" not in resp1:
+                  raise SystemExit(f"MCP initialize failed: {resp1!r}; stderr={_stderr_text()!r}")
+
+              initialized_notif = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+              tools_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+              proc.stdin.write(
+                  (json.dumps(initialized_notif) + "\n" + json.dumps(tools_req) + "\n").encode("utf-8")
+              )
+              proc.stdin.flush()
+
+              resp2 = read_json_for_id(2, timeout_sec=30.0)
+              if "result" not in resp2 or not isinstance(resp2["result"].get("tools"), list):
+                  raise SystemExit(f"MCP tools/list failed: {resp2!r}; stderr={_stderr_text()!r}")
+
+              tools = sorted(t["name"] for t in resp2["result"]["tools"])
+              expected_tools = ["get_saved_audit", "live_simulator_audit", "static_manifest_audit"]
+              if tools != expected_tools:
+                  raise SystemExit(f"Unexpected MCP tools: {tools} (expected {expected_tools})")
+
+              # Only close stdin after tools/list response id=2 has been verified
+              proc.stdin.close()
+              try:
+                  rc = proc.wait(timeout=15)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  proc.wait(timeout=5)
+                  raise SystemExit(f"MCP server did not exit within 15s after stdin EOF; stderr={_stderr_text()!r}")
+              stderr_thread.join(timeout=5)
+              if rc != 0:
+                  raise SystemExit(f"MCP server exited with code {rc}; stderr={_stderr_text()!r}")
+          finally:
+              sel.close()
+              if proc.poll() is None:
+                  proc.kill()
+                  proc.wait(timeout=5)
+
+          print(f"[OK] Built wheel & sdist verified; interactive uvx reviewgate mcp returned {tools}")
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reviewgate-mcp-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publisher)
+    needs: build
+    if: ${{ github.ref == 'refs/heads/main' && inputs.publish_pypi == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/reviewgate-mcp
+    permissions:
+      id-token: write
+      contents: none
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reviewgate-mcp-dist
+          path: dist
+          digest-mismatch: error
+
+      - name: Publish distributions to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          verify-metadata: true
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry (GitHub OIDC)
+    needs: [build, publish-pypi]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.result == 'success' && (needs.publish-pypi.result == 'success' || (inputs.publish_pypi == false && needs.publish-pypi.result == 'skipped')) && inputs.publish_mcp_registry == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.22
+      MCP_PUBLISHER_SHA256: 4d2012be0ba97148a5f194a8d031fc79f69dd74fe8cbe8db08dc29ed625f8158
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify main ref and wait for PyPI JSON API propagation (90s monotonic deadline)
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          git_ref = os.environ.get("GITHUB_REF", "")
+          if git_ref != "refs/heads/main":
+              raise SystemExit(
+                  f"Refusing MCP Registry publish on non-main ref: {git_ref!r} (expected 'refs/heads/main')"
+              )
+
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          version = server["version"]
+          if not re.fullmatch(r"[0-9A-Za-z._+-]+", version):
+              raise SystemExit(f"Invalid version format in server.json: {version!r}")
+
+          url = f"https://pypi.org/pypi/reviewgate-mcp/{version}/json"
+          marker = "<!-- mcp-name: io.github.hendrixAIDev/reviewgate -->"
+          expected_wheel = f"reviewgate_mcp-{version}-py3-none-any.whl"
+          expected_sdist = f"reviewgate_mcp-{version}.tar.gz"
+
+          start = time.monotonic()
+          deadline = start + 90.0
+          attempt = 0
+
+          while True:
+              remaining = deadline - time.monotonic()
+              if remaining <= 0:
+                  break
+              attempt += 1
+              req_timeout = min(15.0, max(1.0, remaining))
+              try:
+                  with urllib.request.urlopen(url, timeout=req_timeout) as resp:
+                      if resp.status == 200:
+                          data = json.loads(resp.read().decode("utf-8"))
+                          info = data.get("info") or {}
+                          info_version = info.get("version")
+                          desc = info.get("description") or ""
+                          urls = data.get("urls") or []
+
+                          has_wheel = any(
+                              isinstance(u, dict)
+                              and u.get("packagetype") == "bdist_wheel"
+                              and u.get("filename") == expected_wheel
+                              and u.get("yanked") is False
+                              for u in urls
+                          )
+                          has_sdist = any(
+                              isinstance(u, dict)
+                              and u.get("packagetype") == "sdist"
+                              and u.get("filename") == expected_sdist
+                              and u.get("yanked") is False
+                              for u in urls
+                          )
+                          if info_version == version and marker in desc and has_wheel and has_sdist:
+                              elapsed = time.monotonic() - start
+                              print(
+                                  f"[OK] PyPI live for reviewgate-mcp=={version} (wheel+sdist non-yanked, "
+                                  f"mcp-name marker verified) in {elapsed:.1f}s (attempt {attempt})"
+                              )
+                              raise SystemExit(0)
+                          print(
+                              f"[WAIT] PyPI HTTP 200 incomplete (version_ok={info_version == version}, "
+                              f"marker_ok={marker in desc}, wheel_ok={has_wheel}, sdist_ok={has_sdist}, "
+                              f"attempt {attempt})"
+                          )
+              except urllib.error.HTTPError as exc:
+                  print(f"[WAIT] PyPI returned HTTP {exc.code} for {url} (attempt {attempt})")
+              except urllib.error.URLError as exc:
+                  print(f"[WAIT] PyPI network error: {exc.reason} (attempt {attempt})")
+
+              remaining_after = deadline - time.monotonic()
+              if remaining_after <= 0:
+                  break
+              time.sleep(min(5.0, remaining_after))
+
+          elapsed = time.monotonic() - start
+          raise SystemExit(
+              f"Timed out after {elapsed:.1f}s ({attempt} attempts) waiting for {url} with "
+              f"version={version!r}, non-yanked {expected_wheel} + {expected_sdist}, and mcp-name marker"
+          )
+          PY
+
+      - name: Download and verify pinned mcp-publisher binary
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${archive}"
+          curl --fail --location --silent --show-error --output "${archive}" "${url}"
+          printf '%s  %s\n' "${MCP_PUBLISHER_SHA256}" "${archive}" | sha256sum -c -
+          tar xzf "${archive}" mcp-publisher
+          chmod +x ./mcp-publisher
+          rm -f "${archive}"
+          ./mcp-publisher --version
+          ./mcp-publisher validate
+
+      - name: Authenticate and publish server.json to Official MCP Registry via GitHub OIDC
+        run: |
+          set -euo pipefail
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
