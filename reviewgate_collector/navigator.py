@@ -18,10 +18,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .environment_doctor import XCRUN_BIN, build_minimal_apple_env, require_trusted_apple_tool
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .visual_heuristics import compute_dhash, hamming_distance, image_l1_delta
 
@@ -191,10 +193,11 @@ def is_unique_screen(
 def _collect_nav_logs(udid: str, env: Dict[str, str], timeout_sec: float) -> List[str]:
     if timeout_sec <= 1.0:
         return []
+    xcrun_bin = require_trusted_apple_tool(XCRUN_BIN, "xcrun") if sys.platform == "darwin" else XCRUN_BIN
     try:
         r = subprocess.run(
             [
-                "xcrun", "simctl", "spawn", udid, "log", "show", "--last", "1m",
+                xcrun_bin, "simctl", "spawn", udid, "log", "show", "--last", "1m",
                 "--style", "compact", "--predicate", 'eventMessage CONTAINS "[ReviewGateNav]"',
             ],
             env=env,
@@ -227,8 +230,8 @@ def explore_additional_screens(
         return max(0.0, (deadline - cleanup_reserve) - time.monotonic())
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["DEVELOPER_DIR"] = developer_dir
+    xcrun_bin = require_trusted_apple_tool(XCRUN_BIN, "xcrun") if sys.platform == "darwin" else XCRUN_BIN
+    env = build_minimal_apple_env(developer_dir=developer_dir)
 
     if not baseline_screenshot.exists():
         return {
@@ -275,9 +278,9 @@ def explore_additional_screens(
 
     try:
         for pre_cmd in (
-            ["xcrun", "simctl", "terminate", udid, bundle_id],
-            ["xcrun", "simctl", "ui", udid, "appearance", "light"],
-            ["xcrun", "simctl", "ui", udid, "content_size", "large"],
+            [xcrun_bin, "simctl", "terminate", udid, bundle_id],
+            [xcrun_bin, "simctl", "ui", udid, "appearance", "light"],
+            [xcrun_bin, "simctl", "ui", udid, "content_size", "large"],
         ):
             rem_pre = work_remaining()
             if rem_pre <= 1.0:
@@ -306,7 +309,7 @@ def explore_additional_screens(
         if rem_launch <= 1.0:
             raise subprocess.TimeoutExpired(cmd="simctl launch", timeout=max_duration_sec)
         launch = subprocess.run(
-            ["xcrun", "simctl", "launch", udid, bundle_id],
+            [xcrun_bin, "simctl", "launch", udid, bundle_id],
             env=launch_env,
             capture_output=True,
             text=True,
@@ -316,7 +319,7 @@ def explore_additional_screens(
         # Best-effort terminate before returning so timed-out launch never leaves app running
         try:
             term_budget = max(1.0, deadline - time.monotonic())
-            subprocess.run(["xcrun", "simctl", "terminate", udid, bundle_id], env=env, capture_output=True, timeout=term_budget)
+            subprocess.run([xcrun_bin, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True, timeout=term_budget)
         except Exception:
             pass
         return {
@@ -377,7 +380,7 @@ def explore_additional_screens(
             cand_path = out_dir / f"cand_{step_name}.png"
             try:
                 shot = subprocess.run(
-                    ["xcrun", "simctl", "io", udid, "screenshot", str(cand_path)],
+                    [xcrun_bin, "simctl", "io", udid, "screenshot", str(cand_path)],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -398,7 +401,7 @@ def explore_additional_screens(
                 verify_path = out_dir / f"verify_{step_name}.png"
                 try:
                     vshot = subprocess.run(
-                        ["xcrun", "simctl", "io", udid, "screenshot", str(verify_path)],
+                        [xcrun_bin, "simctl", "io", udid, "screenshot", str(verify_path)],
                         env=env,
                         capture_output=True,
                         text=True,
@@ -469,7 +472,7 @@ def explore_additional_screens(
     finally:
         cleanup_timeout = max(1.5, deadline - time.monotonic())
         try:
-            subprocess.run(["xcrun", "simctl", "terminate", udid, bundle_id], env=env, capture_output=True, timeout=cleanup_timeout)
+            subprocess.run([xcrun_bin, "simctl", "terminate", udid, bundle_id], env=env, capture_output=True, timeout=cleanup_timeout)
         except Exception:
             pass
 

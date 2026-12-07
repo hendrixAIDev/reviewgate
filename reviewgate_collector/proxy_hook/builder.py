@@ -3,32 +3,34 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import platform
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
+
+from ..environment_doctor import (
+    CODESIGN_BIN,
+    XCRUN_BIN,
+    build_minimal_apple_env,
+    detect_developer_dir as _detect_developer_dir,
+    require_trusted_apple_tool,
+)
 
 HOOK_SOURCE = Path(__file__).parent / "SimProxyHook.m"
 
 
 def detect_developer_dir() -> str:
-    for candidate in (
-        os.environ.get("DEVELOPER_DIR"),
-        "/Applications/Xcode.app/Contents/Developer",
-        str(Path.home() / "Downloads" / "Xcode.app" / "Contents" / "Developer"),
-    ):
-        if candidate and Path(candidate).exists():
-            return candidate
-    raise RuntimeError("Could not locate Xcode DEVELOPER_DIR. Install Xcode or set DEVELOPER_DIR.")
+    return _detect_developer_dir()
 
 
 def get_simulator_sdk_path(developer_dir: Optional[str] = None, timeout_sec: float = 15.0) -> str:
-    env = os.environ.copy()
-    env["DEVELOPER_DIR"] = developer_dir or detect_developer_dir()
+    dev_dir = developer_dir or detect_developer_dir()
+    xcrun_bin = require_trusted_apple_tool(XCRUN_BIN, "xcrun") if sys.platform == "darwin" else XCRUN_BIN
+    env = build_minimal_apple_env(developer_dir=dev_dir)
     out = subprocess.check_output(
-        ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"],
+        [xcrun_bin, "--sdk", "iphonesimulator", "--show-sdk-path"],
         env=env,
         text=True,
         stderr=subprocess.PIPE,
@@ -70,13 +72,14 @@ def ensure_proxy_hook_dylib(
             return dylib_path
 
     dev_dir = developer_dir or detect_developer_dir()
+    xcrun_bin = require_trusted_apple_tool(XCRUN_BIN, "xcrun") if sys.platform == "darwin" else XCRUN_BIN
+    codesign_bin = require_trusted_apple_tool(CODESIGN_BIN, "codesign") if sys.platform == "darwin" else CODESIGN_BIN
     sdk_path = get_simulator_sdk_path(dev_dir, timeout_sec=_remaining("xcrun --show-sdk-path"))
-    env = os.environ.copy()
-    env["DEVELOPER_DIR"] = dev_dir
+    env = build_minimal_apple_env(developer_dir=dev_dir)
 
     target = f"{arch}-apple-ios15.0-simulator"
     cmd = [
-        "xcrun",
+        xcrun_bin,
         "--sdk",
         "iphonesimulator",
         "clang",
@@ -98,11 +101,11 @@ def ensure_proxy_hook_dylib(
     ]
     res = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=_remaining("clang"))
     if res.returncode != 0 or not dylib_path.exists():
-        raise RuntimeError(f"Failed to compile libSimProxyHook.dylib: {res.stderr}")
+        raise RuntimeError(f"Failed to compile libSimProxyHook.dylib (exit code {res.returncode}).")
 
     # Ad-hoc codesign using strictly the remaining budget after clang
     subprocess.run(
-        ["codesign", "--force", "--sign", "-", str(dylib_path)],
+        [codesign_bin, "--force", "--sign", "-", str(dylib_path)],
         env=env,
         capture_output=True,
         timeout=_remaining("codesign"),

@@ -416,33 +416,113 @@ def analyze_info_plist(app_bundle: Optional[Path], repo_root: Optional[Path] = N
     }
 
 
+def _run_macho_tool(
+    tool_name: str,
+    tool_cmd: str,
+    args: List[str],
+    bin_path: Path,
+    cmd_env: Dict[str, str],
+    *,
+    is_darwin: bool,
+    is_trusted_fn: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Run a pinned Mach-O tool and return `(stdout_text, curated_error)` without ever leaking raw `str(exc)`."""
+    bin_name = bin_path.name
+    if is_darwin and not is_trusted_fn(tool_cmd):
+        return None, f"macho_tool_unavailable: {tool_name} is unavailable on {bin_name}"
+    try:
+        raw = subprocess.check_output(
+            [tool_cmd, *args, str(bin_path)],
+            env=cmd_env,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"macho_tool_timeout: {tool_name} timed out on {bin_name}"
+    except subprocess.CalledProcessError as exc:
+        rc = exc.returncode if type(exc.returncode) is int else -1
+        return None, f"macho_tool_failed: {tool_name} exited with code {rc} on {bin_name}"
+    except UnicodeDecodeError:
+        return None, f"macho_tool_decode_error: {tool_name} output could not be decoded on {bin_name}"
+    except OSError:
+        return None, f"macho_scan_io_error: unable to execute {tool_name} on {bin_name}"
+    except Exception:
+        return None, f"macho_tool_failed: {tool_name} scan failed on {bin_name}"
+
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="ignore"), None
+    if isinstance(raw, str):
+        return raw, None
+    return "", None
+
+
 def _scan_macho_binaries(binaries: List[Path]) -> Tuple[List[str], str, str, List[str]]:
+    import sys
+
+    from .environment_doctor import (
+        NM_BIN,
+        OTOOL_BIN,
+        STRINGS_BIN,
+        _is_trusted_system_executable,
+        build_minimal_apple_env,
+        resolve_xcode_status,
+    )
+
     linked_libs: List[str] = []
     nm_chunks: List[str] = []
     strings_chunks: List[str] = []
     errors: List[str] = []
 
+    is_darwin = sys.platform == "darwin"
+    validated_dev_dir: Optional[str] = None
+    if is_darwin:
+        try:
+            xcode_status = resolve_xcode_status()
+            if xcode_status.get("installed") and xcode_status.get("developer_dir"):
+                validated_dev_dir = str(xcode_status["developer_dir"])
+        except Exception:
+            validated_dev_dir = None
+
+    # Minimal child env: explicitly omits any unvalidated/rejected DEVELOPER_DIR from os.environ
+    cmd_env = build_minimal_apple_env(developer_dir=validated_dev_dir)
+    cmd_env.pop("DEVELOPER_DIR", None)
+    if validated_dev_dir:
+        cmd_env["DEVELOPER_DIR"] = validated_dev_dir
+
+    otool_cmd = OTOOL_BIN if is_darwin else "otool"
+    nm_cmd = NM_BIN if is_darwin else "nm"
+    strings_cmd = STRINGS_BIN if is_darwin else "strings"
+
     for bin_path in binaries:
         if not bin_path.exists() or not bin_path.is_file():
             continue
-        try:
-            out = subprocess.check_output(["otool", "-L", str(bin_path)], text=True, stderr=subprocess.PIPE, timeout=30)
+
+        out, err = _run_macho_tool(
+            "otool", otool_cmd, ["-L"], bin_path, cmd_env, is_darwin=is_darwin, is_trusted_fn=_is_trusted_system_executable
+        )
+        if err:
+            errors.append(err)
+        elif out:
             for line in out.splitlines()[1:]:
                 lib = line.strip().split(" ")[0]
                 if lib:
                     linked_libs.append(lib)
-        except Exception as exc:
-            errors.append(f"otool failed on {bin_path.name}: {exc}")
 
-        try:
-            nm_chunks.append(subprocess.check_output(["nm", "-u", str(bin_path)], text=True, errors="ignore", stderr=subprocess.PIPE, timeout=30))
-        except Exception as exc:
-            errors.append(f"nm failed on {bin_path.name}: {exc}")
+        nm_out, nm_err = _run_macho_tool(
+            "nm", nm_cmd, ["-u"], bin_path, cmd_env, is_darwin=is_darwin, is_trusted_fn=_is_trusted_system_executable
+        )
+        if nm_err:
+            errors.append(nm_err)
+        elif nm_out is not None:
+            nm_chunks.append(nm_out)
 
-        try:
-            strings_chunks.append(subprocess.check_output(["strings", "-n", "6", str(bin_path)], text=True, errors="ignore", stderr=subprocess.PIPE, timeout=30))
-        except Exception as exc:
-            errors.append(f"strings failed on {bin_path.name}: {exc}")
+        str_out, str_err = _run_macho_tool(
+            "strings", strings_cmd, ["-n", "6"], bin_path, cmd_env, is_darwin=is_darwin, is_trusted_fn=_is_trusted_system_executable
+        )
+        if str_err:
+            errors.append(str_err)
+        elif str_out is not None:
+            strings_chunks.append(str_out)
 
     return linked_libs, "\n".join(nm_chunks), "\n".join(strings_chunks), errors
 

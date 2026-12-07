@@ -254,6 +254,7 @@ jobs:
               tools = sorted(t["name"] for t in resp2["result"]["tools"])
               expected_tools = [
                   "activate_paid_key",
+                  "check_environment",
                   "claim_free_trial",
                   "create_payment_link",
                   "get_billing_status",

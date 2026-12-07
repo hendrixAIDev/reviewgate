@@ -39,6 +39,11 @@ uv tool install git+https://github.com/hendrixAIDev/reviewgate.git
 ### 1. Local Simulator, Privacy & Visual Audit (MIT Open-Source — No API Key Required)
 
 ```bash
+# Check macOS, Xcode, iOS Simulator runtimes/devices, and Mach-O tools
+reviewgate doctor
+# Optional: create missing standard iPhone/iPad simulator slots (~1s) when iOS runtime is installed
+reviewgate doctor --create-missing-devices
+
 # Build native iphonesimulator proxy hook (cached automatically on first run)
 reviewgate build-hook
 
@@ -142,6 +147,7 @@ You can also pass `REVIEWGATE_API_KEY` directly in `env` for headless/CI setups:
 ```
 
 Exposed MCP tools:
+- `check_environment(create_missing_devices?)` — Inspect macOS, Xcode, iOS Simulator runtime/device form-factor coverage (`iPhone SE`, `iPhone Pro Max`, `iPad Air`), and Mach-O tool readiness with actionable remediation steps (optional `create_missing_devices=true` safely creates missing standard simulator slots via `xcrun simctl create`).
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
 - `live_simulator_audit(app_bundle_path, ..., include_cloud_verdict?)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, automatic pending-checkout redemption, and optional Cloud Verdict API check.
 - `get_saved_audit(app_name, output_dir?)` — Retrieve previously saved JSON audit reports.

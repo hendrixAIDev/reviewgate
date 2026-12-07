@@ -1,4 +1,4 @@
-"""ReviewGate CLI (`reviewgate check <path-to-.app>`, `reviewgate billing ...`, `reviewgate mcp`, `reviewgate build-hook`)."""
+"""ReviewGate CLI (`reviewgate doctor`, `reviewgate check <path-to-.app>`, `reviewgate billing ...`, `reviewgate mcp`, `reviewgate build-hook`)."""
 
 from __future__ import annotations
 
@@ -27,8 +27,94 @@ from .billing_client import (
     resolve_api_key_for_verdict,
     safe_error_message,
 )
+from .environment_doctor import EnvironmentSetupError, inspect_environment
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .simulator_runner import run_bundle_audit
+
+
+def _print_environment_setup_error(exc: EnvironmentSetupError) -> None:
+    payload = redact_sensitive_payload(exc.to_mcp_payload(), _cli_known_secrets())
+    print(f"\n[ReviewGate Environment Not Ready ({payload.get('code', 'setup_error')})]: {payload.get('message', '')}", file=sys.stderr)
+    steps = payload.get("remediation_steps") or []
+    if steps:
+        print("\nRemediation steps:", file=sys.stderr)
+        for idx, step in enumerate(steps, start=1):
+            print(f"  {idx}. {step.get('summary')}", file=sys.stderr)
+            if step.get("command"):
+                print(f"     Command: {step['command']}", file=sys.stderr)
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = inspect_environment(create_missing_devices=bool(args.create_missing_devices))
+    report = redact_sensitive_payload(report, _cli_known_secrets())
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        plat = report["platform"]
+        xc = report["xcode"]
+        sim = report["ios_simulator"]
+        macho = report["macho_tools"]
+        mitm = report["mitm_proxy"]
+
+        print("=== ReviewGate Environment Doctor ===")
+        print(f"[{'OK' if plat['is_macos'] else 'FAIL'}] Platform: {plat['os']} ({plat['arch']})")
+        if xc["installed"]:
+            print(f"[OK] Xcode: {xc['developer_dir']}")
+            if xc.get("xcode_select_dir") and xc["xcode_select_dir"] != xc["developer_dir"]:
+                print(f"     (auto-detected full Xcode; active xcode-select is {xc['xcode_select_dir']})")
+            elif xc.get("xcode_select_status") in ("untrusted_or_invalid", "unavailable"):
+                print(f"     (auto-detected full Xcode; xcode-select status: {xc['xcode_select_status']})")
+        else:
+            clt_note = " (Command Line Tools only)" if xc.get("command_line_tools_only") else ""
+            print(f"[FAIL] Xcode: not found{clt_note}")
+
+        runtimes = sim.get("available_runtimes") or []
+        if runtimes:
+            rt_names = ", ".join(rt.get("name") or rt.get("identifier") or "iOS" for rt in runtimes)
+            print(f"[OK] iOS Simulator Runtimes: {rt_names}")
+        else:
+            print("[FAIL] iOS Simulator Runtimes: none installed")
+
+        sel = sim.get("selected_devices") or {}
+        for slot in ("iphone_small", "iphone_large", "ipad"):
+            dev = sel.get(slot)
+            if isinstance(dev, dict) and dev.get("name"):
+                print(f"[OK] Simulator ({slot}): {dev['name']} [{dev.get('udid', '')}]")
+            else:
+                print(f"[FAIL] Simulator ({slot}): missing")
+
+        if sim.get("created_devices"):
+            print("[OK] Created missing simulator device(s):")
+            for cdev in sim["created_devices"]:
+                print(f"     - {cdev['slot']}: {cdev['name']} [{cdev.get('udid', '')}]")
+
+        if sim.get("error_code"):
+            print(f"[FAIL] Simulator Diagnostic Error: {sim['error_code']}")
+        if sim.get("provisioning_errors"):
+            for perr in sim["provisioning_errors"]:
+                print(f"[FAIL] Simulator Provisioning ({perr.get('slot')}): {perr.get('code')}")
+
+        macho_ok = report["ready_for_static_macho_audit"]
+        macho_status = ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in macho.items())
+        print(f"[{'OK' if macho_ok else 'FAIL'}] Mach-O Tools: {macho_status}")
+
+        mitm_tag = "OK" if mitm.get("mitmdump_installed") else "OPTIONAL"
+        print(f"[{mitm_tag}] mitmdump: {'installed' if mitm.get('mitmdump_installed') else 'not installed'} ({mitm.get('note')})")
+
+        print(
+            f"\nReady for live_simulator_audit: {'YES' if report['ready_for_live_simulator_audit'] else 'NO'} | "
+            f"Ready for static Mach-O audit: {'YES' if report['ready_for_static_macho_audit'] else 'NO'}"
+        )
+
+        steps = report.get("remediation_steps") or []
+        if steps:
+            print("\nRemediation steps:")
+            for idx, step in enumerate(steps, start=1):
+                print(f"  {idx}. [{step.get('code')}] {step.get('summary')}")
+                if step.get("command"):
+                    print(f"     Command: {step['command']}")
+
+    return 0 if report["ready_for_live_simulator_audit"] else 1
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
@@ -58,6 +144,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
             fallback_api_key=fallback_key,
             provider_override=args.provider,
         )
+    except EnvironmentSetupError as exc:
+        payload = redact_sensitive_payload(exc.to_mcp_payload(), _cli_known_secrets())
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            _print_environment_setup_error(exc)
+        return 3
     except BillingApiError as exc:
         if args.json:
             print(
@@ -361,7 +454,11 @@ def _cmd_mcp(_args: argparse.Namespace) -> int:
 
 
 def _cmd_build_hook(args: argparse.Namespace) -> int:
-    out = ensure_proxy_hook_dylib(force_rebuild=args.force)
+    try:
+        out = ensure_proxy_hook_dylib(force_rebuild=args.force)
+    except EnvironmentSetupError as exc:
+        _print_environment_setup_error(exc)
+        return 1
     print(f"Built libSimProxyHook.dylib -> {out}")
     return 0
 
@@ -372,6 +469,15 @@ def main(argv=None) -> int:
         description="ReviewGate — AI App Store Pre-Submission Simulator & Verdict CLI",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doctor = sub.add_parser("doctor", help="Inspect macOS, Xcode, iOS Simulator runtimes/devices, and Mach-O readiness")
+    p_doctor.add_argument("--json", action="store_true", help="Print structured JSON readiness report to stdout")
+    p_doctor.add_argument(
+        "--create-missing-devices",
+        action="store_true",
+        help="Safely create missing standard iPhone/iPad simulator device slots via `xcrun simctl create` (~1s)",
+    )
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     p_check = sub.add_parser("check", help="Run full simulator + privacy + visual audit on a pre-built .app bundle")
     p_check.add_argument("app_bundle", help="Path to pre-built iphonesimulator .app bundle")

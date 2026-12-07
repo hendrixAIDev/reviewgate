@@ -18,6 +18,7 @@ import plistlib
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +32,15 @@ from .billing_client import (
     normalize_issuer_origin,
     redact_sensitive_text,
     safe_error_message,
+)
+from .environment_doctor import (
+    NETWORKSETUP_BIN,
+    XCRUN_BIN,
+    _is_trusted_system_executable,
+    build_minimal_apple_env,
+    find_mitmdump_bin,
+    require_trusted_apple_tool,
+    select_simulator_devices as _doctor_select_simulator_devices,
 )
 from .navigator import explore_additional_screens
 from .privacy_storekit_rules import evaluate_live_network_privacy, run_static_bundle_audit
@@ -50,21 +60,8 @@ SIM_NOISE_SUBSTRINGS = (
 )
 
 
-def find_mitmdump_bin() -> Optional[str]:
-    for candidate in (
-        shutil.which("mitmdump"),
-        str(Path.home() / ".local" / "bin" / "mitmdump"),
-        "/opt/homebrew/bin/mitmdump",
-    ):
-        if candidate and Path(candidate).exists():
-            return candidate
-    return None
-
-
 def xcode_env(developer_dir: Optional[str] = None) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["DEVELOPER_DIR"] = developer_dir or detect_developer_dir()
-    return env
+    return build_minimal_apple_env(developer_dir=developer_dir or detect_developer_dir())
 
 
 def run_cmd(
@@ -72,8 +69,11 @@ def run_cmd(
     env: Optional[Dict[str, str]] = None,
     timeout: int = 180,
 ) -> subprocess.CompletedProcess:
+    exec_cmd = list(cmd)
+    if exec_cmd and exec_cmd[0] in ("xcrun", XCRUN_BIN):
+        exec_cmd[0] = require_trusted_apple_tool(XCRUN_BIN, "xcrun") if sys.platform == "darwin" else XCRUN_BIN
     return subprocess.run(
-        cmd,
+        exec_cmd,
         env=env or xcode_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -89,8 +89,16 @@ def find_free_port() -> int:
 
 
 def detect_host_upstream_proxy() -> Optional[str]:
+    if sys.platform != "darwin" or not _is_trusted_system_executable(NETWORKSETUP_BIN):
+        return None
     try:
-        r = subprocess.run(["networksetup", "-getwebproxy", "Wi-Fi"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            [NETWORKSETUP_BIN, "-getwebproxy", "Wi-Fi"],
+            env=build_minimal_apple_env(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         enabled = False
         server = ""
         port = ""
@@ -127,39 +135,12 @@ def validate_app_bundle(app_bundle: Path) -> Tuple[str, str, str]:
     return bundle_id, exe_name, app_display_name
 
 
-def select_simulator_devices() -> Dict[str, Dict[str, str]]:
-    """Select iPhone SE (3rd gen), iPhone 16 Pro Max, and iPad Air 11-inch (M3) with fallbacks."""
-    r = run_cmd(["xcrun", "simctl", "list", "devices", "available", "--json"])
-    if r.returncode != 0:
-        raise RuntimeError(f"simctl list devices failed: {r.stderr}")
-    data = json.loads(r.stdout)
-    ios_devices = []
-    for runtime_id, devs in data.get("devices", {}).items():
-        if "SimRuntime.iOS" not in runtime_id:
-            continue
-        for d in devs:
-            if d.get("isAvailable"):
-                dc = dict(d)
-                dc["runtime"] = runtime_id
-                ios_devices.append(dc)
-    if not ios_devices:
-        raise RuntimeError("No available iOS Simulator runtimes/devices found.")
-
-    def pick(preferred: List[str], prefix: str) -> Dict[str, str]:
-        for sub in preferred:
-            for d in ios_devices:
-                if sub.lower() in d["name"].lower():
-                    return d
-        for d in ios_devices:
-            if d["name"].startswith(prefix):
-                return d
-        return ios_devices[0]
-
-    return {
-        "iphone_small": pick(["iPhone SE (3rd generation)", "iPhone SE", "iPhone 16e", "iPhone 16"], "iPhone"),
-        "iphone_large": pick(["iPhone 16 Pro Max", "iPhone 15 Pro Max", "iPhone 16 Plus"], "iPhone"),
-        "ipad": pick(["iPad Air 11-inch (M3)", "iPad Air 11-inch", "iPad Pro 11-inch", "iPad (A16)", "iPad"], "iPad"),
-    }
+def select_simulator_devices(create_missing_devices: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Select iPhone SE (3rd gen), iPhone 16 Pro Max, and iPad Air 11-inch (M3) with strict form-factor checks."""
+    return _doctor_select_simulator_devices(
+        developer_dir=detect_developer_dir(),
+        create_missing_devices=create_missing_devices,
+    )
 
 
 def ensure_booted(udid: str, wait_sec: int = 90) -> None:
@@ -293,7 +274,7 @@ def run_mitm_privacy_probe(
     if upstream:
         mitm_cmd.extend(["--mode", f"upstream:{upstream}"])
 
-    mitm_env = os.environ.copy()
+    mitm_env = build_minimal_apple_env()
     mitm_env["REVIEWGATE_MITM_OUT"] = str(mitm_jsonl)
 
     with open(mitm_log, "w", encoding="utf-8") as logf:
@@ -703,9 +684,14 @@ def run_bundle_audit(
 ) -> Dict[str, Any]:
     """Run full local ReviewGate collector pipeline against a pre-built `.app` bundle."""
     total_t0 = time.time()
+    # Fail fast with structured EnvironmentSetupError on non-macOS or missing Xcode
+    detect_developer_dir()
     app_bundle = Path(app_bundle).expanduser().resolve()
     bundle_id, exe_name, display_name = validate_app_bundle(app_bundle)
     resolved_name = app_name or display_name or app_bundle.stem
+
+    # Verify iOS Simulator runtime & all 3 required form-factor devices before creating artifacts
+    devices = select_simulator_devices()
 
     artifact_dir = Path(output_dir or (Path.cwd() / "artifacts_out" / resolved_name)).resolve()
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -713,8 +699,7 @@ def run_bundle_audit(
     # 1) Static bundle audit
     static_report = run_static_bundle_audit(app_bundle, repo_root)
 
-    # 2) Select simulators & run pre-ATT MITM + crash check on small iPhone
-    devices = select_simulator_devices()
+    # 2) Run pre-ATT MITM + crash check on small iPhone
     small_udid = devices["iphone_small"]["udid"]
 
     mitm_report: Dict[str, Any] = {}

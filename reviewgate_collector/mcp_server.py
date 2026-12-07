@@ -28,6 +28,7 @@ from .billing_client import (
     resolve_api_key_for_verdict,
     safe_error_message,
 )
+from .environment_doctor import EnvironmentSetupError, inspect_environment
 from .privacy_storekit_rules import run_static_bundle_audit
 from .simulator_runner import run_bundle_audit
 
@@ -126,16 +127,73 @@ def _sanitize_verdict_for_mcp(verdict: Any, known_secrets: List[str]) -> Any:
 
 
 @mcp.tool()
+def check_environment(create_missing_devices: StrictBool = False) -> str:
+    """
+    Inspect whether this machine is ready for ReviewGate live iOS Simulator and static Mach-O audits.
+
+    Call `check_environment` FIRST if you are unsure whether the user's machine has macOS, full Xcode,
+    an iOS Simulator runtime, and all 3 required form-factor simulator devices (small iPhone, large iPhone, iPad),
+    or whenever `live_simulator_audit` returns `status: "environment_not_ready"`.
+
+    Returns a clean, secret-free JSON report with `platform`, `ready_for_live_simulator_audit`,
+    `ready_for_static_macho_audit`, `xcode`, `ios_simulator`, `macho_tools`, `mitm_proxy`, and
+    ordered `remediation_steps` (empty `[]` when everything is ready).
+
+    When an iOS Simulator runtime is installed but a required device slot (e.g., iPad) is missing,
+    ask the user for permission and call `check_environment(create_missing_devices=True)` to safely
+    create the missing standard simulator device(s) via `xcrun simctl create` (~1s).
+    """
+    known_secrets = _known_secrets_for_redaction()
+    if type(create_missing_devices) is not bool:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_create_missing_devices",
+                "status_code": 400,
+                "message": "Invalid create_missing_devices; expected a boolean.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    res = inspect_environment(create_missing_devices=create_missing_devices)
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
 def static_manifest_audit(app_bundle_path: str, repo_path: Optional[str] = None) -> str:
     """
     Precision static audit of a pre-built `.app` bundle (and optional source repo):
     inspects PrivacyInfo.xcprivacy, Info.plist, Mach-O Required-Reason API symbols,
     tracking SDK fingerprints, StoreKit 2 / Paywall compliance, and private API refs.
     """
-    res = run_static_bundle_audit(
-        app_bundle=Path(app_bundle_path),
-        repo_root=Path(repo_path) if repo_path else None,
-    )
+    known_secrets = _known_secrets_for_redaction()
+    try:
+        res = run_static_bundle_audit(
+            app_bundle=Path(app_bundle_path),
+            repo_root=Path(repo_path) if repo_path else None,
+        )
+    except EnvironmentSetupError as exc:
+        return json.dumps(_redact_recursive(exc.to_mcp_payload(), known_secrets), indent=2, ensure_ascii=False)
+    except OSError:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "static_audit_io_error",
+                "message": "Static bundle audit failed due to a filesystem or tool I/O error.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    except Exception:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "static_audit_failed",
+                "message": "Static bundle audit failed due to an unexpected error.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
     return json.dumps(res, indent=2, ensure_ascii=False)
 
 
@@ -157,6 +215,11 @@ def live_simulator_audit(
       2) 3-device (iPhone SE, iPhone 16 Pro Max, iPad Air) x Light/Dark x 200% Dynamic Type capture
       3) Optional shallow TabBar/Settings/Paywall exploration (<=35s)
       4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING + agent_fix_prompt.
+
+    Environment readiness:
+      - Call `check_environment()` first if unsure whether macOS, Xcode, and iOS Simulators are ready.
+      - If prerequisites are missing, returns structured JSON with `status: "environment_not_ready"`,
+        `code`, `message`, `agent_hint`, and `remediation_steps` instead of a raw traceback.
 
     Zero-copy-paste billing:
       - Automatically redeems any newly paid checkout from ~/.reviewgate/credentials.json before calling Cloud Verdict.
@@ -193,6 +256,12 @@ def live_simulator_audit(
             api_url=effective_api_url,
             api_key=primary_key,
             fallback_api_key=fallback_key,
+        )
+    except EnvironmentSetupError as exc:
+        return json.dumps(
+            _redact_recursive(exc.to_mcp_payload(), known_secrets),
+            indent=2,
+            ensure_ascii=False,
         )
     except BillingApiError as exc:
         return json.dumps(
