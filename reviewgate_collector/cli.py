@@ -9,12 +9,23 @@ from pathlib import Path
 
 from . import DEFAULT_REVIEWGATE_API_URL
 from .billing_client import (
+    DEFAULT_POLL_INTERVAL_SECONDS,
     BillingApiError,
+    _collect_vault_secrets,
+    _compute_trusted_auto_open_origins,
+    _get_in_flight_secrets,
+    _resolve_target_issuer,
+    _validate_wait_seconds,
     claim_trial_key,
     create_agent_payment_link,
     get_billing_status,
+    open_checkout_url_safely,
+    read_vault,
+    redact_sensitive_payload,
+    redact_sensitive_text,
     redeem_pending_checkouts,
     resolve_api_key_for_verdict,
+    safe_error_message,
 )
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .simulator_runner import run_bundle_audit
@@ -126,16 +137,45 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_known_secrets() -> list[str]:
+    secrets_list = list(_get_in_flight_secrets())
+    try:
+        secrets_list.extend(_collect_vault_secrets(read_vault()))
+    except Exception:
+        pass
+    return secrets_list
+
+
+def _cli_safe_error(exc: Exception) -> tuple[str, str]:
+    known = _cli_known_secrets()
+    if isinstance(exc, BillingApiError):
+        return exc.error_code, redact_sensitive_text(safe_error_message(exc.error_code), known)
+    err_lower = str(exc).lower()
+    if "wait_seconds" in err_lower:
+        return "invalid_wait_seconds", "Invalid wait_seconds; expected an integer between 0 and 120."
+    if "open_browser" in err_lower:
+        return "invalid_open_browser", "Invalid open_browser; expected a boolean."
+    if "session_id" in err_lower:
+        return "invalid_session_id", safe_error_message("invalid_session_id")
+    if "plan" in err_lower:
+        return "invalid_plan", safe_error_message("invalid_plan")
+    if "api url" in err_lower or "https://" in err_lower:
+        return "invalid_api_url", "Invalid API URL; must be an https:// URL (or loopback http:// for local testing)."
+    return "billing_error", redact_sensitive_text("Billing command failed due to invalid input or response.", known)
+
+
 def _cmd_billing_trial(args: argparse.Namespace) -> int:
     try:
         res = claim_trial_key(owner=args.owner, api_url=args.api_url, force=args.force)
-    except BillingApiError as exc:
+    except (ValueError, BillingApiError) as exc:
+        err_code, msg = _cli_safe_error(exc)
         if args.json:
-            print(json.dumps({"status": "error", "error": exc.error_code, "message": str(exc)}, indent=2))
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2))
         else:
-            print(f"Error claiming free trial: {exc}", file=sys.stderr)
+            print(f"Error claiming free trial: {msg}", file=sys.stderr)
         return 1
 
+    res = redact_sensitive_payload(res, _cli_known_secrets())
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
@@ -154,38 +194,120 @@ def _cmd_billing_trial(args: argparse.Namespace) -> int:
 
 def _cmd_billing_checkout(args: argparse.Namespace) -> int:
     try:
-        res = create_agent_payment_link(plan=args.plan, api_url=args.api_url, sandbox=args.sandbox)
-    except (ValueError, BillingApiError) as exc:
+        wait_sec = _validate_wait_seconds(args.wait_seconds)
+    except ValueError as exc:
+        err_code, msg = _cli_safe_error(exc)
         if args.json:
-            print(json.dumps({"status": "error", "message": str(exc)}, indent=2))
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2))
         else:
-            print(f"Error creating payment link: {exc}", file=sys.stderr)
+            print(f"Error: {msg}", file=sys.stderr)
         return 1
 
     if args.json:
+        try:
+            res = create_agent_payment_link(
+                plan=args.plan,
+                api_url=args.api_url,
+                sandbox=args.sandbox,
+                open_browser=args.open_browser,
+                wait_seconds=wait_sec,
+            )
+        except (ValueError, BillingApiError) as exc:
+            err_code, msg = _cli_safe_error(exc)
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2))
+            return 1
+        res = redact_sensitive_payload(res, _cli_known_secrets())
         print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    try:
+        res = create_agent_payment_link(
+            plan=args.plan,
+            api_url=args.api_url,
+            sandbox=args.sandbox,
+            open_browser=False,
+            wait_seconds=0,
+        )
+    except (ValueError, BillingApiError) as exc:
+        _err_code, msg = _cli_safe_error(exc)
+        print(f"Error creating payment link: {msg}", file=sys.stderr)
+        return 1
+
+    res = redact_sensitive_payload(res, _cli_known_secrets())
+    print(f"Plan:         {res['plan']} ({res['amount_display']})", flush=True)
+    print(f"Checkout URL: {res['checkout_url']}", flush=True)
+    print(f"Session ID:   {res['session_id']}", flush=True)
+
+    if args.open_browser:
+        try:
+            target_origin = _resolve_target_issuer(args.api_url, read_vault())
+        except Exception:
+            target_origin = ""
+        if target_origin in _compute_trusted_auto_open_origins():
+            browser_opened, _reason = open_checkout_url_safely(
+                res["checkout_url"],
+                expected_session_id=res["session_id"],
+            )
+            if browser_opened:
+                print("Opened Stripe Checkout in your local browser.", flush=True)
+
+    if wait_sec > 0:
+        print(f"Waiting up to {wait_sec}s for Stripe payment completion...", flush=True)
+        try:
+            act = redeem_pending_checkouts(
+                session_id=res["session_id"],
+                wait_seconds=wait_sec,
+                poll_interval=DEFAULT_POLL_INTERVAL_SECONDS,
+                api_url=args.api_url,
+            )
+        except (ValueError, BillingApiError) as exc:
+            _err_code, msg = _cli_safe_error(exc)
+            print(f"Error activating paid key: {msg}", file=sys.stderr)
+            return 1
+        act = redact_sensitive_payload(act, _cli_known_secrets())
+        act_status = act.get("status")
+        if act_status == "activated":
+            print(
+                f"Activated paid key ({act.get('key_preview')}, tier={act.get('tier')}, "
+                f"quota={act.get('quota_remaining')}/{act.get('quota_limit')}) in {act.get('credentials_path')}.",
+                flush=True,
+            )
+        elif act_status in ("pending_payment", "rate_limited"):
+            print(
+                f"Status: {act_status} — once payment finishes, run "
+                "`reviewgate billing activate --wait 60` or re-run `reviewgate check`.",
+                flush=True,
+            )
+        else:
+            print(
+                f"Status: {act_status} — Session expired or canceled; run "
+                "`reviewgate billing checkout` to create a fresh payment link.",
+                flush=True,
+            )
     else:
-        print(f"Plan:         {res['plan']} ({res['amount_display']})")
-        print(f"Checkout URL: {res['checkout_url']}")
-        print(f"Session ID:   {res['session_id']}")
-        print("After paying, run `reviewgate billing activate --wait 60` or re-run `reviewgate check` — no API-key copy-paste required.")
+        print(
+            "After paying, run `reviewgate billing activate --wait 60` or re-run `reviewgate check` — no API-key copy-paste required.",
+            flush=True,
+        )
     return 0
 
 
 def _cmd_billing_activate(args: argparse.Namespace) -> int:
     try:
         res = redeem_pending_checkouts(
-            session_id=args.session_id or "",
+            session_id=args.session_id,
             wait_seconds=args.wait,
             api_url=args.api_url,
         )
-    except BillingApiError as exc:
+    except (ValueError, BillingApiError) as exc:
+        err_code, msg = _cli_safe_error(exc)
         if args.json:
-            print(json.dumps({"status": "error", "error": exc.error_code, "message": str(exc)}, indent=2))
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2))
         else:
-            print(f"Error activating paid key: {exc}", file=sys.stderr)
+            print(f"Error activating paid key: {msg}", file=sys.stderr)
         return 1
 
+    res = redact_sensitive_payload(res, _cli_known_secrets())
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
@@ -200,7 +322,17 @@ def _cmd_billing_activate(args: argparse.Namespace) -> int:
 
 
 def _cmd_billing_status(args: argparse.Namespace) -> int:
-    res = get_billing_status(api_url=args.api_url, reveal_key=args.reveal)
+    try:
+        res = get_billing_status(api_url=args.api_url, reveal_key=args.reveal)
+    except (ValueError, BillingApiError) as exc:
+        err_code, msg = _cli_safe_error(exc)
+        if args.json:
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2))
+        else:
+            print(f"Error checking billing status: {msg}", file=sys.stderr)
+        return 1
+    if not args.reveal:
+        res = redact_sensitive_payload(res, _cli_known_secrets())
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
@@ -274,13 +406,27 @@ def main(argv=None) -> int:
 
     p_b_co = b_sub.add_parser("checkout", help="Create a clickable Stripe / Apple Pay checkout link")
     p_b_co.add_argument("--plan", choices=["single_run", "indie_pro"], default="single_run", help="Billing plan")
+    p_b_co.add_argument(
+        "--open-browser",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically open Stripe Checkout in your local browser (default: true)",
+    )
+    p_b_co.add_argument(
+        "--wait-seconds",
+        "--wait",
+        dest="wait_seconds",
+        type=int,
+        default=90,
+        help="Seconds to poll for payment completion (0-120; 0 skips waiting)",
+    )
     p_b_co.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
     p_b_co.add_argument("--sandbox", action="store_true", help="Create a Stripe sandbox test checkout session")
     p_b_co.add_argument("--json", action="store_true", help="Print JSON output")
     p_b_co.set_defaults(func=_cmd_billing_checkout)
 
     p_b_act = b_sub.add_parser("activate", help="Redeem a paid checkout session into ~/.reviewgate/credentials.json")
-    p_b_act.add_argument("--session-id", default="", help="Optional specific Stripe session_id to redeem")
+    p_b_act.add_argument("--session-id", default=None, help="Optional specific Stripe session_id to redeem")
     p_b_act.add_argument("--wait", type=int, default=30, help="Seconds to poll for payment completion (0-120)")
     p_b_act.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
     p_b_act.add_argument("--json", action="store_true", help="Print JSON output")

@@ -64,11 +64,12 @@ reviewgate billing trial
 # Run audit (automatically uses ~/.reviewgate/credentials.json; pass --local-only to stay 100% local)
 reviewgate check /path/to/MyApp.app --explore-tabs
 
-# Need more runs? Generate a clickable Stripe / Apple Pay link right in your terminal
+# Need more runs? Opens Stripe / Apple Pay in your browser, prints the URL immediately,
+# and automatically activates your paid key within ~2s of payment:
 reviewgate billing checkout --plan single_run   # or --plan indie_pro
+reviewgate billing checkout --plan single_run --no-open-browser --wait-seconds 0  # headless/SSH
 
-# Once paid on phone or browser, ReviewGate activates your paid key automatically on the next check
-# (or activate explicitly):
+# Or activate any pending checkout manually:
 reviewgate billing activate --wait 60
 reviewgate billing status
 ```
@@ -120,8 +121,8 @@ Or using the installed `reviewgate` binary (`uv tool install reviewgate-ios-mcp`
 Coding agents (Claude Code, Codex, Cursor) can activate Cloud Verdicts **directly inside chat** with zero API-key copy-paste and zero raw secret exposure in LLM chat logs:
 
 1. Call `claim_free_trial()` — mints 3 free runs and stores the key in `~/.reviewgate/credentials.json` (`0600`), returning only a masked preview.
-2. When quota hits `402 quota_exceeded`, call `create_payment_link(plan="single_run" | "indie_pro")` — returns a clickable Stripe / Apple Pay link right in chat.
-3. As soon as you pay on your phone or browser, call `activate_paid_key()` **or simply tell your agent to continue / re-run `live_simulator_audit()`** — ReviewGate automatically redeems and activates the paid key into `~/.reviewgate/credentials.json` (`0600`)!
+2. When quota hits `402 quota_exceeded`, pick a plan (`single_run` `$3.90` or `indie_pro` `$29/mo`) and let your agent call `create_payment_link(plan=..., open_browser=true, wait_seconds=90)` — ReviewGate validates the official Stripe Checkout host (`checkout.stripe.com` / `pay.stripe.com`), opens Stripe / Apple Pay in your local browser, and polls for up to `90s`.
+3. As soon as you finish Apple Pay / card checkout, ReviewGate detects the verified payment within ~2 seconds, activates your paid key in `~/.reviewgate/credentials.json` (`0600`), and returns `"status": "activated"` so your coding agent **resumes your audit automatically in the same turn without you typing anything**! (In headless/SSH environments or if payment takes longer than `wait_seconds`, it returns `checkout_url` immediately without blocking; `activate_paid_key()` or the next `live_simulator_audit()` activates automatically once paid.)
 4. Privacy guarantee: pass `include_cloud_verdict=false` to `live_simulator_audit` to force 100% local-only execution even when a key is stored in `~/.reviewgate/credentials.json`.
 
 You can also pass `REVIEWGATE_API_KEY` directly in `env` for headless/CI setups:
@@ -144,10 +145,10 @@ Exposed MCP tools:
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
 - `live_simulator_audit(app_bundle_path, ..., include_cloud_verdict?)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, automatic pending-checkout redemption, and optional Cloud Verdict API check.
 - `get_saved_audit(app_name, output_dir?)` — Retrieve previously saved JSON audit reports.
-- `claim_free_trial(owner?, api_url?)` — Claim 3 free cloud runs into `~/.reviewgate/credentials.json` (`0600`) without exposing the raw key.
-- `create_payment_link(plan?, api_url?, sandbox?)` — Generate a clickable Stripe / Apple Pay checkout link (`single_run` or `indie_pro`) bound to a local high-entropy nonce.
-- `activate_paid_key(session_id?, wait_seconds?, api_url?)` — Poll and redeem a paid checkout session into `~/.reviewgate/credentials.json` (`0600`) with masked output only.
-- `get_billing_status(api_url?)` — Inspect active tier, masked key preview, remaining cloud quota, and pending checkouts.
+- `claim_free_trial(owner?)` — Claim 3 free cloud runs into `~/.reviewgate/credentials.json` (`0600`) without exposing the raw key.
+- `create_payment_link(plan?, open_browser?, wait_seconds?)` — Validate & auto-open an official Stripe / Apple Pay checkout link (`single_run` or `indie_pro`) in the local browser for trusted local-config issuers and poll up to `wait_seconds` (`0..120`, default `90s`) for same-turn activation, falling back immediately to `checkout_url` if headless/SSH.
+- `activate_paid_key(session_id?, wait_seconds?)` — Poll and redeem a paid checkout session into `~/.reviewgate/credentials.json` (`0600`) with masked output only.
+- `get_billing_status()` — Inspect active tier, masked key preview, remaining cloud quota, and pending checkouts.
 
 ---
 

@@ -27,14 +27,18 @@ import math
 import os
 import re
 import secrets
+import shutil
 import stat
+import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 DEFAULT_REVIEWGATE_API_URL = "https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev"
 DEFAULT_CREDENTIALS_PATH = "~/.reviewgate/credentials.json"
@@ -44,10 +48,18 @@ ENV_API_URL = "REVIEWGATE_API_URL"
 
 MAX_PENDING_CHECKOUTS = 5
 MAX_WAIT_SECONDS = 120
+DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+DEFAULT_HTTP_TIMEOUT = 15.0
 MAX_PENDING_AGE_SECONDS = 86400
 PENDING_INTENT_TTL_SECONDS = 300
 RENEWABLE_RECHECK_FALLBACK_SECONDS = 60
 VALID_PLANS = ("single_run", "indie_pro")
+DEFAULT_ALLOWED_CHECKOUT_HOSTS: Tuple[str, ...] = ("checkout.stripe.com", "pay.stripe.com")
+_CHECKOUT_SESSION_ID_RE = re.compile(r"^cs_(?:live|test)_[A-Za-z0-9_]{8,200}$")
+_SAFE_SLUG_FIELD_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_SAFE_CURRENCY_RE = re.compile(r"^[a-zA-Z]{3}$")
+_MAX_IN_FLIGHT_SECRETS = 64
+_in_flight_local = threading.local()
 
 # B1 residual: ONLY permanently irreversible states are terminal!
 # Reversible states (`subscription_temporarily_inactive`, `entitlement_temporarily_inactive`,
@@ -100,13 +112,16 @@ KNOWN_UPSTREAM_ERROR_CODES = frozenset(
         "network_error",
         "cross_origin_redirect",
         "too_many_pending_checkouts",
+        "invalid_checkout_url",
+        "malformed_upstream_response",
         "upstream_request_failed",
     }
 )
 
 AGENT_UPGRADE_HINT = (
-    "Call MCP tool create_payment_link(plan='single_run' or 'indie_pro') to get an Apple Pay / Stripe link; "
-    "once the user pays, ReviewGate activates the new key automatically with zero copy-paste."
+    "Ask the user to pick single_run ($3.90) or indie_pro ($29/mo), then call MCP tool "
+    "create_payment_link(plan='single_run' or 'indie_pro', open_browser=True, wait_seconds=90) "
+    "to open Stripe / Apple Pay directly and auto-activate the paid key in the same turn."
 )
 
 SAFE_ERROR_MESSAGES: Dict[str, str] = {
@@ -143,11 +158,18 @@ SAFE_ERROR_MESSAGES: Dict[str, str] = {
         "Too many unpaid checkout links already pending (5); complete payment on an existing link or wait for it to expire."
     ),
     "forbidden_browser_origin": "Request rejected by billing origin guard.",
+    "invalid_session_id": "Invalid Stripe Checkout session_id.",
+    "invalid_checkout_url": "Billing server returned an untrusted or invalid Stripe Checkout URL.",
+    "malformed_upstream_response": "Upstream billing service returned a malformed response.",
     "upstream_request_failed": "ReviewGate billing request failed.",
 }
 
 _SECRET_TOKEN_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])(?:sk|rk|pk|whsec|rg)_[A-Za-z0-9_-]{4,}\b|Bearer\s+[A-Za-z0-9._~+/=-]{6,})",
+    re.IGNORECASE,
+)
+_MASKED_KEY_PREVIEW_RE = re.compile(
+    r"^(?:[a-z0-9]{1,16}_[a-z0-9]{1,16}_(?:[A-Za-z0-9_-]{4}\.\.\.[A-Za-z0-9_-]{4}|\*\*\*\*)|[A-Za-z0-9_-]{6}\.\.\.[A-Za-z0-9_-]{4}|\*\*\*\*)$",
     re.IGNORECASE,
 )
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -156,6 +178,12 @@ _TRUSTED_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 
 def safe_error_message(error_code: str, fallback: str = "ReviewGate billing request failed.") -> str:
     return SAFE_ERROR_MESSAGES.get(str(error_code or "").strip(), fallback)
+
+
+def _is_safe_masked_key_preview(value: Any, secrets_tuple: Sequence[str]) -> bool:
+    if not isinstance(value, str) or not _MASKED_KEY_PREVIEW_RE.fullmatch(value):
+        return False
+    return not any(sec and len(sec) >= 8 and sec in value for sec in secrets_tuple)
 
 
 def redact_sensitive_text(text: Any, extra_secrets: Iterable[Optional[str]] = ()) -> str:
@@ -173,16 +201,20 @@ def redact_sensitive_text(text: Any, extra_secrets: Iterable[Optional[str]] = ()
 
 def redact_sensitive_payload(value: Any, extra_secrets: Iterable[Optional[str]] = ()) -> Any:
     """Recursively redact BOTH dictionary keys and string values against known secrets & token patterns (M1)."""
-    secrets_tuple = tuple(s for s in extra_secrets if isinstance(s, str) and s.strip())
+    secrets_tuple = tuple(s.strip() for s in extra_secrets if isinstance(s, str) and s.strip())
     if isinstance(value, str):
         return redact_sensitive_text(value, secrets_tuple)
     if isinstance(value, list):
         return [redact_sensitive_payload(item, secrets_tuple) for item in value]
     if isinstance(value, dict):
-        return {
-            redact_sensitive_text(str(k), secrets_tuple): redact_sensitive_payload(v, secrets_tuple)
-            for k, v in value.items()
-        }
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            rk = redact_sensitive_text(str(k), secrets_tuple)
+            if rk == "key_preview" and _is_safe_masked_key_preview(v, secrets_tuple):
+                out[rk] = v
+            else:
+                out[rk] = redact_sensitive_payload(v, secrets_tuple)
+        return out
     return value
 
 
@@ -241,6 +273,203 @@ def normalize_issuer_origin(url: str) -> str:
     default_port = 443 if scheme == "https" else 80
     port_fmt = f":{port}" if (port is not None and port != default_port) else ""
     return f"{scheme}://{host_fmt}{port_fmt}"
+
+
+def _record_in_flight_secret(secret: Optional[str]) -> None:
+    """Record a transient in-flight nonce/key on the current thread so post-redemption redaction still scrubs it."""
+    if not isinstance(secret, str):
+        return
+    clean = secret.strip()
+    if len(clean) < 8:
+        return
+    buf: List[str] = getattr(_in_flight_local, "secrets", None)
+    if buf is None:
+        buf = []
+        _in_flight_local.secrets = buf
+    if clean in buf:
+        buf.remove(clean)
+    buf.append(clean)
+    if len(buf) > _MAX_IN_FLIGHT_SECRETS:
+        del buf[: len(buf) - _MAX_IN_FLIGHT_SECRETS]
+
+
+def _get_in_flight_secrets() -> List[str]:
+    buf: Optional[List[str]] = getattr(_in_flight_local, "secrets", None)
+    return list(buf) if buf else []
+
+
+def _validate_wait_seconds(wait_seconds: Any) -> int:
+    """Validate `wait_seconds` strictly as an int (rejecting bool/str/float) and clamp to `0..MAX_WAIT_SECONDS`."""
+    if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int):
+        raise ValueError(f"Invalid wait_seconds; expected an integer between 0 and {MAX_WAIT_SECONDS}.")
+    return max(0, min(wait_seconds, MAX_WAIT_SECONDS))
+
+
+def validate_checkout_session_id(session_id: Any, *, expected_mode: Optional[str] = None) -> Optional[str]:
+    """Validate a canonical non-empty Stripe Checkout Session ID (`cs_live_...` / `cs_test_...`)."""
+    if not isinstance(session_id, str):
+        return None
+    clean = session_id.strip()
+    if not clean or not _CHECKOUT_SESSION_ID_RE.fullmatch(clean):
+        return None
+    if expected_mode == "live" and not clean.startswith("cs_live_"):
+        return None
+    if expected_mode == "sandbox" and not clean.startswith("cs_test_"):
+        return None
+    return clean
+
+
+def _compute_trusted_auto_open_origins(
+    default_api_url: str = DEFAULT_REVIEWGATE_API_URL,
+    env_url_name: str = ENV_API_URL,
+) -> frozenset[str]:
+    """Return issuer origins trusted for automatic OS browser launch (built-in default + local env override)."""
+    origins = {normalize_issuer_origin(default_api_url)}
+    env_url = (os.environ.get(env_url_name) or "").strip()
+    if env_url:
+        try:
+            origins.add(normalize_issuer_origin(env_url))
+        except ValueError:
+            pass
+    return frozenset(origins)
+
+
+def validate_checkout_url(
+    checkout_url: Any,
+    *,
+    expected_session_id: Optional[str] = None,
+    allowed_checkout_hosts: Sequence[str] = DEFAULT_ALLOWED_CHECKOUT_HOSTS,
+    allow_loopback_http_checkout_for_tests: bool = False,
+) -> Tuple[bool, str]:
+    """Strictly validate a Stripe Checkout URL (and optional exact `session_id` path binding) before returning or opening."""
+    if not isinstance(checkout_url, str) or not checkout_url:
+        return False, "blocked_untrusted_checkout_url"
+    if checkout_url.startswith("-"):
+        return False, "blocked_untrusted_checkout_url"
+    if "\\" in checkout_url:
+        return False, "blocked_untrusted_checkout_url"
+    for ch in checkout_url:
+        code = ord(ch)
+        if code < 33 or code == 127 or ch.isspace():
+            return False, "blocked_untrusted_checkout_url"
+
+    try:
+        parsed = urllib.parse.urlsplit(checkout_url)
+        port = parsed.port
+    except ValueError:
+        return False, "malformed_checkout_url"
+
+    scheme = (parsed.scheme or "").lower()
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False, "blocked_untrusted_checkout_url"
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        return False, "blocked_untrusted_checkout_url"
+    if not parsed.path or not parsed.path.startswith("/"):
+        return False, "blocked_untrusted_checkout_url"
+
+    allowed_hosts = {
+        str(h).strip().lower()
+        for h in (allowed_checkout_hosts or ())
+        if isinstance(h, str) and str(h).strip()
+    }
+    if allow_loopback_http_checkout_for_tests and hostname in _LOOPBACK_HOSTS:
+        if scheme not in ("http", "https"):
+            return False, "blocked_untrusted_checkout_url"
+    else:
+        if scheme != "https" or port is not None or hostname not in allowed_hosts:
+            return False, "blocked_untrusted_checkout_url"
+
+    if expected_session_id is not None:
+        valid_sid = validate_checkout_session_id(expected_session_id)
+        if not valid_sid:
+            return False, "blocked_untrusted_checkout_url"
+        path_segments = [seg for seg in parsed.path.split("/") if seg]
+        if valid_sid not in path_segments:
+            return False, "blocked_untrusted_checkout_url"
+        if hostname in ("checkout.stripe.com", "pay.stripe.com"):
+            if len(path_segments) < 2 or path_segments[-1] != valid_sid or path_segments[-2] != "pay":
+                return False, "blocked_untrusted_checkout_url"
+
+    return True, "ok"
+
+
+def _is_truthy_env(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def open_checkout_url_safely(
+    checkout_url: Any,
+    *,
+    expected_session_id: Optional[str] = None,
+    browser_opener: Optional[Callable[[str], bool]] = None,
+    allowed_checkout_hosts: Sequence[str] = DEFAULT_ALLOWED_CHECKOUT_HOSTS,
+    allow_loopback_http_checkout_for_tests: bool = False,
+) -> Tuple[bool, str]:
+    """Open a strictly validated Stripe Checkout URL in the local interactive browser.
+
+    - Always validates `checkout_url` against `allowed_checkout_hosts` (and optional `expected_session_id`)
+      BEFORE invoking `browser_opener` or any OS subprocess.
+    - Blocks real OS launches automatically under `PYTEST_CURRENT_TEST`, `CI`, or SSH sessions.
+    - Invokes `/usr/bin/open -- <url>` on macOS and `xdg-open <url>` on Linux (`shell=False`, `timeout=5`).
+    """
+    ok, reason = validate_checkout_url(
+        checkout_url,
+        expected_session_id=expected_session_id,
+        allowed_checkout_hosts=allowed_checkout_hosts,
+        allow_loopback_http_checkout_for_tests=allow_loopback_http_checkout_for_tests,
+    )
+    if not ok:
+        return False, reason
+
+    if browser_opener is not None:
+        try:
+            opened = bool(browser_opener(checkout_url))
+            return (True, "opened") if opened else (False, "opener_failed")
+        except Exception:
+            return False, "opener_failed"
+
+    if (os.environ.get("PYTEST_CURRENT_TEST") or "").strip() or _is_truthy_env(os.environ.get("CI")):
+        return False, "blocked_in_ci_or_test"
+    if (os.environ.get("SSH_CONNECTION") or "").strip() or (os.environ.get("SSH_TTY") or "").strip():
+        return False, "headless_ssh_session"
+
+    try:
+        if sys.platform == "darwin":
+            opener_path = "/usr/bin/open"
+            if not (os.path.isfile(opener_path) and os.access(opener_path, os.X_OK)):
+                return False, "opener_unavailable"
+            proc = subprocess.run(
+                [opener_path, "--", checkout_url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                close_fds=True,
+            )
+            return (True, "opened") if proc.returncode == 0 else (False, "opener_failed")
+
+        if sys.platform.startswith("linux"):
+            if not ((os.environ.get("DISPLAY") or "").strip() or (os.environ.get("WAYLAND_DISPLAY") or "").strip()):
+                return False, "no_display"
+            xdg_open = shutil.which("xdg-open")
+            if not xdg_open:
+                return False, "opener_unavailable"
+            proc = subprocess.run(
+                [xdg_open, checkout_url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+                close_fds=True,
+            )
+            return (True, "opened") if proc.returncode == 0 else (False, "opener_failed")
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "opener_failed"
+
+    return False, "unsupported_platform"
 
 
 def resolve_credentials_path(credentials_path: Optional[Path | str] = None) -> Path:
@@ -548,7 +777,7 @@ def _normalize_vault(raw: Any) -> Dict[str, Any]:
         _add_legacy_unbound(raw["active_api_key"], raw.get("tier"), raw.get("activated_at"), now_sec)
 
     pending: List[Dict[str, Any]] = []
-    seen_sids: set[str] = set()
+    seen_origin_sids: set[Tuple[str, str]] = set()
     if isinstance(raw.get("pending_checkouts"), list):
         for item in raw["pending_checkouts"]:
             if (
@@ -559,8 +788,6 @@ def _normalize_vault(raw: Any) -> Dict[str, Any]:
                 and item["nonce"].strip()
             ):
                 sid = item["session_id"].strip()
-                if sid in seen_sids:
-                    continue
                 # H3 residual: Require explicit per-checkout issuer_origin / api_url (never fall back to global api_url!)
                 raw_origin = str(item.get("issuer_origin") or item.get("api_url") or "").strip()
                 if not raw_origin:
@@ -569,7 +796,10 @@ def _normalize_vault(raw: Any) -> Dict[str, Any]:
                     origin = normalize_issuer_origin(raw_origin)
                 except ValueError:
                     continue
-                seen_sids.add(sid)
+                key_pair = (origin, sid)
+                if key_pair in seen_origin_sids:
+                    continue
+                seen_origin_sids.add(key_pair)
                 mode = str(item.get("mode") or ("sandbox" if sid.startswith("cs_test_") else "live"))
                 if mode not in ("live", "sandbox"):
                     mode = "live"
@@ -938,7 +1168,7 @@ def _http_json(
     expected_origin = normalize_issuer_origin(url)
     req_headers: Dict[str, str] = {
         "Accept": "application/json",
-        "User-Agent": "reviewgate-collector/0.2.0",
+        "User-Agent": "reviewgate-collector/0.2.1",
     }
     if headers:
         req_headers.update(headers)
@@ -1004,13 +1234,14 @@ def _upsert_key_record(vault: Dict[str, Any], record: Dict[str, Any]) -> None:
     """Append or update a key record in `vault['keys']` without overwriting other distinct purchases."""
     key_id = record["key_id"]
     sid = record.get("session_id")
+    origin = record.get("issuer_origin")
     updated = False
     new_keys: List[Dict[str, Any]] = []
     for existing in vault.get("keys") or []:
         if not isinstance(existing, dict):
             continue
         same_id = existing.get("key_id") == key_id
-        same_sid = bool(sid and existing.get("session_id") == sid)
+        same_sid = bool(sid and existing.get("session_id") == sid and existing.get("issuer_origin") == origin)
         if same_id or same_sid:
             new_keys.append(record)
             updated = True
@@ -1213,31 +1444,98 @@ def claim_trial_key(
     }
 
 
+def _validate_optional_positive_strict_int(
+    data: Dict[str, Any],
+    key: str,
+    *,
+    max_value: Optional[int] = None,
+) -> Optional[int]:
+    if key not in data or data[key] is None:
+        return None
+    val = data[key]
+    if type(val) is not int or val <= 0 or (max_value is not None and val > max_value):
+        raise BillingApiError(
+            safe_error_message("malformed_upstream_response"),
+            status_code=502,
+            error_code="malformed_upstream_response",
+        )
+    return val
+
+
+def _validate_optional_nonneg_strict_int(data: Dict[str, Any], key: str) -> Optional[int]:
+    if key not in data or data[key] is None:
+        return None
+    val = data[key]
+    if type(val) is not int or val < 0:
+        raise BillingApiError(
+            safe_error_message("malformed_upstream_response"),
+            status_code=502,
+            error_code="malformed_upstream_response",
+        )
+    return val
+
+
+def _validate_slug_field(val: Any, active_secrets: Sequence[str]) -> str:
+    if not isinstance(val, str) or not _SAFE_SLUG_FIELD_RE.fullmatch(val):
+        raise BillingApiError(
+            safe_error_message("malformed_upstream_response"),
+            status_code=502,
+            error_code="malformed_upstream_response",
+        )
+    for sec in active_secrets:
+        if sec and (val == sec or sec in val):
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=502,
+                error_code="malformed_upstream_response",
+            )
+    return val
+
+
 def create_agent_payment_link(
     plan: str = "single_run",
     api_url: Optional[str] = None,
     *,
     sandbox: bool = False,
+    open_browser: bool = True,
+    wait_seconds: int = 90,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    wait_only_if_browser_opened: bool = True,
+    allow_untrusted_issuer_auto_open: bool = False,
+    browser_opener: Optional[Callable[[str], bool]] = None,
+    allowed_checkout_hosts: Sequence[str] = DEFAULT_ALLOWED_CHECKOUT_HOSTS,
+    allow_loopback_http_checkout_for_tests: bool = False,
     credentials_path: Optional[Path | str] = None,
     timeout: float = 20.0,
 ) -> Dict[str, Any]:
-    """Generate a clickable Stripe / Apple Pay Checkout link bound to a local high-entropy nonce.
+    """Generate a Stripe / Apple Pay Checkout link bound to a local high-entropy nonce, optionally auto-open
+    it in the user's browser (for trusted local-config issuers only), and poll for same-turn activation
+    when `browser_opened` is True.
 
-    - Enforces a non-evicting cap (`MAX_PENDING_CHECKOUTS = 5`) after running a quick prune sweep.
-    - Persists a durable `pending_intent` BEFORE the network POST and sends `Idempotency-Key: rg-agent-<intent_id>`
-      so retrying after a dropped response reuses the exact same nonce and Stripe Checkout Session.
-    - Verifies returned `mode` matches requested `sandbox` intent before persisting or returning the link.
+    - Strictly validates `wait_seconds` (`int`, rejecting `bool`, clamped `0..120`) and `open_browser` (`bool`).
+    - Enforces a non-evicting cap (`MAX_PENDING_CHECKOUTS = 5`) after running a bounded prune sweep (`<=5s`).
+    - Persists a durable `pending_intent` BEFORE the network POST and preserves it on malformed/untrusted
+      upstream responses so retries keep exact `Idempotency-Key` + `nonce` identity.
+    - Strictly validates upstream response schema (`session_id`, `mode`, `amount_cents`, `currency`, `plan`,
+      timestamps) and binds `checkout_url` to the exact canonical `session_id` & Stripe allowlist host.
+    - Trusted-Issuer Auto-Open Gate: suppresses automatic browser launch when `target_origin` is not in
+      `{DEFAULT_REVIEWGATE_API_URL, REVIEWGATE_API_URL}` unless `allow_untrusted_issuer_auto_open=True`.
+    - Zero-Blind-Block Rule: when `wait_only_if_browser_opened=True` (default), NEVER sleeps/polls
+      unless `browser_opened is True`; immediately returns `status="pending_payment"` + `checkout_url`.
     """
     norm_plan = str(plan or "").strip()
     if norm_plan not in VALID_PLANS:
         raise ValueError("Invalid plan; expected one of: single_run, indie_pro.")
+    if not isinstance(open_browser, bool):
+        raise ValueError("Invalid open_browser; expected a boolean.")
+    clamped_wait = _validate_wait_seconds(wait_seconds)
 
     requested_mode = "sandbox" if sandbox else "live"
     cred_path = resolve_credentials_path(credentials_path)
     vault_snapshot = read_vault(cred_path)
     target_origin = _resolve_target_issuer(api_url, vault_snapshot)
 
-    # H4: Non-evicting pending checkout cap — prune dead/paid checkouts first before refusing
+    # H4 + Finding #7: Non-evicting cap — run a tightly bounded prune sweep (<=3s/req, <=5s total)
     initial_pending_count = len(vault_snapshot.get("pending_checkouts") or []) + len(vault_snapshot.get("pending_intents") or [])
     if initial_pending_count >= MAX_PENDING_CHECKOUTS:
         try:
@@ -1245,7 +1543,8 @@ def create_agent_payment_link(
                 wait_seconds=0,
                 api_url=target_origin,
                 credentials_path=cred_path,
-                timeout=min(timeout, 8.0),
+                timeout=min(timeout, 3.0),
+                max_total_seconds=5.0,
             )
         except Exception:
             pass
@@ -1278,7 +1577,6 @@ def create_agent_payment_link(
                 break
 
         # H4 partial: Reserve capacity across pending_checkouts + distinct active pending_intents!
-        # Deduplicated retries stay within their original reservation; new distinct intents never exceed 5.
         other_intents_count = len([i for i in active_intents if intent is None or i.get("intent_id") != intent.get("intent_id")])
         needed_slots = len(active_pending) + other_intents_count + 1
         if needed_slots > MAX_PENDING_CHECKOUTS:
@@ -1302,6 +1600,8 @@ def create_agent_payment_link(
 
     intent_id = intent["intent_id"]
     nonce = intent["nonce"]
+    _record_in_flight_secret(nonce)
+    active_secrets = [nonce, *_get_in_flight_secrets(), *_collect_vault_secrets(vault_snapshot)]
     nonce_sha256 = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
     req_body: Dict[str, Any] = {
@@ -1328,7 +1628,7 @@ def create_agent_payment_link(
             ]
             _write_vault_unlocked(dir_fd, cred_name, vault)
 
-    if status not in (200, 201) or not data.get("checkout_url") or not data.get("session_id"):
+    if status not in (200, 201):
         code = _extract_error_code(data, status)
         raise BillingApiError(
             safe_error_message(code, f"Failed to create payment link (HTTP {status})."),
@@ -1337,8 +1637,10 @@ def create_agent_payment_link(
             retry_after=_parse_retry_after(resp_headers),
         )
 
+    # Finding #4: From here on, ANY malformed/untrusted response preserves `pending_intent` intact!
     # H5: Verify returned server mode strictly matches requested sandbox/live intent!
-    returned_mode = str(data.get("mode") or "").strip().lower()
+    returned_mode_raw = data.get("mode")
+    returned_mode = returned_mode_raw.strip().lower() if isinstance(returned_mode_raw, str) else ""
     if returned_mode not in ("live", "sandbox") or returned_mode != requested_mode:
         raise BillingApiError(
             safe_error_message("mode_mismatch"),
@@ -1346,35 +1648,73 @@ def create_agent_payment_link(
             error_code="mode_mismatch",
         )
 
-    session_id = str(data["session_id"]).strip()
-    checkout_url = str(data["checkout_url"]).strip()
-    if not checkout_url.startswith("https://"):
+    # Finding #1 & #5: Require canonical non-empty session_id matching expected mode
+    session_id = validate_checkout_session_id(data.get("session_id"), expected_mode=returned_mode)
+    if not session_id or any(sec and (session_id == sec or sec in session_id) for sec in active_secrets):
         raise BillingApiError(
-            "Billing server returned a non-HTTPS checkout URL.",
+            safe_error_message("malformed_upstream_response"),
             status_code=502,
-            error_code="stripe_checkout_failed",
+            error_code="malformed_upstream_response",
         )
 
-    amount_cents = int(data.get("amount_cents") or (2900 if norm_plan == "indie_pro" else 390))
-    currency = str(data.get("currency") or "usd").lower()
-    expires_in_seconds = int(data.get("expires_in_seconds") or 3600)
-    persist_now = int(time.time())
-    # H1 partial: Prefer server-authoritative creation, Stripe expiry, and redeem_expires_at timestamps!
-    srv_created = int(data["created_at"]) if isinstance(data.get("created_at"), (int, float)) and int(data["created_at"]) > 0 else persist_now
-    srv_stripe_exp = (
-        int(data["stripe_expires_at"])
-        if isinstance(data.get("stripe_expires_at"), (int, float)) and int(data["stripe_expires_at"]) > 0
-        else (
-            int(data["expires_at"])
-            if isinstance(data.get("expires_at"), (int, float)) and int(data["expires_at"]) > 0
-            else srv_created + expires_in_seconds
+    # Finding #3: Strict upstream schema validation (never interpolate raw offending values!)
+    raw_amount = data.get("amount_cents")
+    if type(raw_amount) is not int or not (0 < raw_amount <= 100_000_000):
+        raise BillingApiError(
+            safe_error_message("malformed_upstream_response"),
+            status_code=502,
+            error_code="malformed_upstream_response",
         )
+    amount_cents = raw_amount
+
+    raw_currency = data.get("currency")
+    if not isinstance(raw_currency, str) or not _SAFE_CURRENCY_RE.fullmatch(raw_currency):
+        raise BillingApiError(
+            safe_error_message("malformed_upstream_response"),
+            status_code=502,
+            error_code="malformed_upstream_response",
+        )
+    currency = raw_currency.lower()
+
+    if "plan" in data and data["plan"] is not None:
+        returned_plan = _validate_slug_field(data["plan"], active_secrets)
+        if returned_plan != norm_plan:
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=502,
+                error_code="malformed_upstream_response",
+            )
+
+    expires_in_opt = _validate_optional_positive_strict_int(data, "expires_in_seconds", max_value=86400 * 30)
+    expires_in_seconds = expires_in_opt if expires_in_opt is not None else 3600
+    persist_now = int(time.time())
+    srv_created_opt = _validate_optional_positive_strict_int(data, "created_at")
+    srv_created = srv_created_opt if srv_created_opt is not None else persist_now
+    srv_stripe_exp_opt = _validate_optional_positive_strict_int(data, "stripe_expires_at")
+    srv_exp_opt = _validate_optional_positive_strict_int(data, "expires_at")
+    srv_stripe_exp = (
+        srv_stripe_exp_opt
+        if srv_stripe_exp_opt is not None
+        else (srv_exp_opt if srv_exp_opt is not None else srv_created + expires_in_seconds)
     )
-    srv_redeem_exp = (
-        int(data["redeem_expires_at"])
-        if isinstance(data.get("redeem_expires_at"), (int, float)) and int(data["redeem_expires_at"]) > 0
-        else srv_created + 5400
+    srv_redeem_exp_opt = _validate_optional_positive_strict_int(data, "redeem_expires_at")
+    srv_redeem_exp = srv_redeem_exp_opt if srv_redeem_exp_opt is not None else srv_created + 5400
+
+    # Finding #1, #4, #6: Strictly bind checkout_url to allowlist host AND exact session_id; preserve pending_intent on reject!
+    raw_checkout_url = data.get("checkout_url")
+    url_ok, _url_reason = validate_checkout_url(
+        raw_checkout_url,
+        expected_session_id=session_id,
+        allowed_checkout_hosts=allowed_checkout_hosts,
+        allow_loopback_http_checkout_for_tests=allow_loopback_http_checkout_for_tests,
     )
+    if not url_ok:
+        raise BillingApiError(
+            safe_error_message("invalid_checkout_url"),
+            status_code=502,
+            error_code="invalid_checkout_url",
+        )
+    checkout_url = str(raw_checkout_url)
 
     entry = {
         "session_id": session_id,
@@ -1388,13 +1728,17 @@ def create_agent_payment_link(
         "expires_at": srv_redeem_exp,
     }
 
-    # Atomically promote pending_intent -> pending_checkouts in ONE vault write (defensive cap enforcement)
+    # Finding #5: Atomically promote pending_intent -> pending_checkouts deduped by (issuer_origin, session_id)
     with _vault_lock(cred_path) as (dir_fd, cred_name):
         vault = _read_vault_unlocked(dir_fd, cred_name)
         vault["pending_intents"] = [
             i for i in vault.get("pending_intents") or [] if i.get("intent_id") != intent_id
         ]
-        existing_others = [p for p in vault.get("pending_checkouts") or [] if p.get("session_id") != session_id]
+        existing_others = [
+            p
+            for p in vault.get("pending_checkouts") or []
+            if (p.get("issuer_origin"), p.get("session_id")) != (target_origin, session_id)
+        ]
         if len(existing_others) >= MAX_PENDING_CHECKOUTS:
             raise BillingApiError(
                 safe_error_message("too_many_pending_checkouts"),
@@ -1407,68 +1751,193 @@ def create_agent_payment_link(
         _write_vault_unlocked(dir_fd, cred_name, vault)
 
     amount_display = _format_amount_display(norm_plan, amount_cents, currency)
-    return {
-        "status": "checkout_ready",
-        "checkout_url": checkout_url,
-        "session_id": session_id,
-        "plan": norm_plan,
-        "amount_cents": amount_cents,
-        "currency": currency,
-        "amount_display": amount_display,
-        "mode": returned_mode,
-        "created_at": srv_created,
-        "stripe_expires_at": srv_stripe_exp,
-        "redeem_expires_at": srv_redeem_exp,
-        "expires_in_seconds": expires_in_seconds,
-        "instructions": (
-            f"Open this Stripe / Apple Pay checkout link ({amount_display}): {checkout_url}\n"
-            "No need to copy an API key! Once payment completes, either call activate_paid_key() "
-            "or simply run live_simulator_audit() again — ReviewGate activates your paid key automatically."
-        ),
-    }
+
+    # Finding #1: Trusted-Issuer Auto-Open Gate (default + local env override only unless explicitly opted in)
+    trusted_origins = _compute_trusted_auto_open_origins(DEFAULT_REVIEWGATE_API_URL, ENV_API_URL)
+    issuer_trusted_for_auto_open = (target_origin in trusted_origins) or bool(allow_untrusted_issuer_auto_open)
+
+    browser_opened = False
+    if open_browser and issuer_trusted_for_auto_open:
+        browser_opened, _open_reason = open_checkout_url_safely(
+            checkout_url,
+            expected_session_id=session_id,
+            browser_opener=browser_opener,
+            allowed_checkout_hosts=allowed_checkout_hosts,
+            allow_loopback_http_checkout_for_tests=allow_loopback_http_checkout_for_tests,
+        )
+
+    should_poll = clamped_wait > 0 and (browser_opened or not wait_only_if_browser_opened)
+    if should_poll:
+        redeem_res = redeem_pending_checkouts(
+            session_id=session_id,
+            wait_seconds=clamped_wait,
+            poll_interval=poll_interval,
+            api_url=target_origin,
+            credentials_path=cred_path,
+            timeout=min(timeout, DEFAULT_HTTP_TIMEOUT),
+        )
+        r_status = str(redeem_res.get("status") or "")
+        redaction_secrets = [nonce, *_get_in_flight_secrets()]
+        if r_status == "activated":
+            return redact_sensitive_payload(
+                {
+                    "status": "activated",
+                    "browser_opened": browser_opened,
+                    "session_id": session_id,
+                    "plan": redeem_res.get("plan") or norm_plan,
+                    "tier": redeem_res.get("tier") or norm_plan,
+                    "mode": redeem_res.get("mode") or returned_mode,
+                    "livemode": redeem_res.get("livemode", returned_mode == "live"),
+                    "amount_cents": amount_cents,
+                    "currency": currency,
+                    "amount_display": amount_display,
+                    "quota_limit": redeem_res.get("quota_limit"),
+                    "quota_remaining": redeem_res.get("quota_remaining"),
+                    "key_preview": redeem_res.get("key_preview"),
+                    "credentials_path": redeem_res.get("credentials_path", str(cred_path)),
+                    "next_action": (
+                        "Payment completed and API key activated automatically. "
+                        "Immediately continue the user's task in this same turn without waiting for user input."
+                    ),
+                },
+                redaction_secrets,
+            )
+        if r_status in ("pending_payment", "rate_limited"):
+            pending_out: Dict[str, Any] = {
+                "status": r_status,
+                "browser_opened": browser_opened,
+                "checkout_url": checkout_url,
+                "session_id": session_id,
+                "plan": norm_plan,
+                "amount_cents": amount_cents,
+                "currency": currency,
+                "amount_display": amount_display,
+                "mode": returned_mode,
+                "created_at": srv_created,
+                "stripe_expires_at": srv_stripe_exp,
+                "redeem_expires_at": srv_redeem_exp,
+                "expires_in_seconds": expires_in_seconds,
+                "next_action": (
+                    "Browser checkout opened, still awaiting payment completion. "
+                    "Share checkout_url as backup; once the user finishes paying, call activate_paid_key or re-run the audit."
+                ),
+            }
+            if r_status == "rate_limited":
+                pending_out["retry_after_seconds"] = redeem_res.get("retry_after_seconds")
+                pending_out["message"] = redeem_res.get("message") or safe_error_message("rate_limit_exceeded")
+            if redeem_res.get("last_error_code"):
+                pending_out["last_error_code"] = redeem_res["last_error_code"]
+                pending_out["last_error"] = redeem_res.get("last_error")
+            return redact_sensitive_payload(pending_out, redaction_secrets)
+
+        term_status = (
+            r_status
+            if (r_status in TERMINAL_REDEEM_ERROR_CODES or r_status in ("expired", "no_pending_checkouts"))
+            else "checkout_session_expired"
+        )
+        return redact_sensitive_payload(
+            {
+                "status": term_status,
+                "browser_opened": browser_opened,
+                "session_id": session_id,
+                "plan": norm_plan,
+                "amount_cents": amount_cents,
+                "currency": currency,
+                "amount_display": amount_display,
+                "mode": returned_mode,
+                "message": safe_error_message(term_status, "This checkout session is no longer active."),
+                "next_action": (
+                    "Checkout session expired or was canceled. Call create_payment_link again if the user wants a fresh Stripe Checkout link."
+                ),
+            },
+            redaction_secrets,
+        )
+
+    return redact_sensitive_payload(
+        {
+            "status": "pending_payment",
+            "browser_opened": browser_opened,
+            "checkout_url": checkout_url,
+            "session_id": session_id,
+            "plan": norm_plan,
+            "amount_cents": amount_cents,
+            "currency": currency,
+            "amount_display": amount_display,
+            "mode": returned_mode,
+            "created_at": srv_created,
+            "stripe_expires_at": srv_stripe_exp,
+            "redeem_expires_at": srv_redeem_exp,
+            "expires_in_seconds": expires_in_seconds,
+            "next_action": (
+                "Browser checkout opened. Once payment completes, call activate_paid_key or re-run the audit to activate automatically."
+                if browser_opened
+                else "Share checkout_url with the user so they can complete Apple Pay / Stripe Checkout. Once paid, call activate_paid_key or re-run the audit to activate automatically."
+            ),
+            "instructions": (
+                f"Open this Stripe / Apple Pay checkout link ({amount_display}): {checkout_url}\n"
+                "No need to copy an API key! Once payment completes, either call activate_paid_key() "
+                "or simply run live_simulator_audit() again — ReviewGate activates your paid key automatically."
+            ),
+        },
+        [nonce, *_get_in_flight_secrets()],
+    )
 
 
-def _prune_pending_sessions(cred_path: Path, session_ids: Sequence[str]) -> int:
-    if not session_ids:
+def _prune_pending_sessions(cred_path: Path, session_pairs: Sequence[Tuple[str, str]]) -> int:
+    if not session_pairs:
         return 0
-    drop = set(session_ids)
+    drop = set(session_pairs)
     with _vault_lock(cred_path) as (dir_fd, cred_name):
         vault = _read_vault_unlocked(dir_fd, cred_name)
         vault["pending_checkouts"] = [
-            p for p in vault.get("pending_checkouts") or [] if p.get("session_id") not in drop
+            p
+            for p in vault.get("pending_checkouts") or []
+            if (p.get("issuer_origin"), p.get("session_id")) not in drop
         ]
         _write_vault_unlocked(dir_fd, cred_name, vault)
         return len(vault["pending_checkouts"])
 
 
 def redeem_pending_checkouts(
-    session_id: str = "",
+    session_id: Optional[str] = None,
     wait_seconds: int = 0,
-    poll_interval: float = 3.0,
+    poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     *,
     api_url: Optional[str] = None,
     credentials_path: Optional[Path | str] = None,
-    timeout: float = 15.0,
+    timeout: float = DEFAULT_HTTP_TIMEOUT,
+    max_total_seconds: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Redeem pending agent checkouts strictly against each entry's bound HTTPS `issuer_origin`.
 
+    - `session_id=None` polls across matching pending checkouts; any explicit non-None `session_id`
+      must be a canonical Stripe Checkout session ID (`cs_live_...` / `cs_test_...`) or raises `ValueError`.
     - Never sends a nonce to an origin other than the entry's stored `issuer_origin` (`H3`).
-    - Discards a pending entry ONLY on explicit terminal error codes:
-      `checkout_session_expired`, `redemption_window_expired`, `key_revoked`, `subscription_inactive` (`B1`).
-    - Honors `Retry-After` backoff on HTTP `429` (`L1`).
-    - Commits activated key + pending removal in ONE atomic `fsync` + `os.replace` + `fsync(dir_fd)` write (`B1`/`M3`).
-    - Never returns raw `api_key` or `nonce` (`M1`).
+    - Strictly validates upstream `tier`, `plan`, `quota_limit`, `quota_remaining`, `livemode` and tracks
+      in-flight nonces/keys for post-redemption redaction.
+    - Bounds each poll HTTP timeout by remaining wait budget (`deadline - time.monotonic()`).
+    - Commits activated key + `(issuer_origin, session_id)` pending removal atomically (`0600`).
     """
     cred_path = resolve_credentials_path(credentials_path)
-    clamped_wait = max(0, min(int(wait_seconds), MAX_WAIT_SECONDS))
+    clamped_wait = _validate_wait_seconds(wait_seconds)
     interval = max(0.05, float(poll_interval))
-    deadline = time.monotonic() + clamped_wait
-    target_sid = str(session_id or "").strip()
+    start_mono = time.monotonic()
+    deadline = start_mono + clamped_wait
+    sweep_deadline = (start_mono + float(max_total_seconds)) if max_total_seconds is not None else None
+
+    target_sid: Optional[str] = None
+    if session_id is not None:
+        valid_target = validate_checkout_session_id(session_id)
+        if not valid_target:
+            raise ValueError("Invalid session_id; expected a canonical Stripe Checkout session_id.")
+        target_sid = valid_target
+
     filter_origin = normalize_issuer_origin(api_url) if (api_url and api_url.strip()) else None
 
     last_terminal_status: Optional[str] = None
     last_error_code: Optional[str] = None
     last_retry_after: Optional[int] = None
+    in_flight_secrets: List[str] = list(_get_in_flight_secrets())
 
     while True:
         now_sec = int(time.time())
@@ -1486,23 +1955,41 @@ def redeem_pending_checkouts(
             candidates = list(fresh_pending)
             if filter_origin is not None:
                 candidates = [p for p in candidates if p.get("issuer_origin") == filter_origin]
-            if target_sid:
+            if target_sid is not None:
                 candidates = [p for p in candidates if p.get("session_id") == target_sid]
 
         if not candidates:
             return {
                 "status": last_terminal_status or "no_pending_checkouts",
                 "pending_count": 0,
-                "session_id": target_sid or None,
+                "session_id": target_sid,
             }
 
-        terminal_ids: List[str] = []
+        terminal_pairs: List[Tuple[str, str]] = []
         still_pending: List[Dict[str, Any]] = []
         saw_rate_limit = False
 
-        for entry in candidates:
+        for idx, entry in enumerate(candidates):
+            # Finding #7: Bound per-poll HTTP timeout by remaining wait / sweep budget
+            req_timeout = float(timeout)
+            if clamped_wait > 0:
+                rem_wait = deadline - time.monotonic()
+                if rem_wait <= 0:
+                    still_pending.extend(candidates[idx:])
+                    break
+                req_timeout = min(req_timeout, max(1.0, rem_wait))
+            if sweep_deadline is not None:
+                rem_sweep = sweep_deadline - time.monotonic()
+                if rem_sweep <= 0:
+                    still_pending.extend(candidates[idx:])
+                    break
+                req_timeout = min(req_timeout, max(0.5, rem_sweep))
+
             sid = entry["session_id"]
             nonce = entry["nonce"]
+            _record_in_flight_secret(nonce)
+            if nonce not in in_flight_secrets:
+                in_flight_secrets.append(nonce)
             # H3: ALWAYS redeem against the checkout's own stored issuer_origin!
             entry_origin = entry["issuer_origin"]
             try:
@@ -1510,7 +1997,7 @@ def redeem_pending_checkouts(
                     "POST",
                     f"{entry_origin}/v1/billing/agent-redeem",
                     payload={"session_id": sid, "nonce": nonce},
-                    timeout=timeout,
+                    timeout=req_timeout,
                 )
             except BillingApiError as exc:
                 last_error_code = exc.error_code
@@ -1519,17 +2006,38 @@ def redeem_pending_checkouts(
 
             raw_key = data.get("api_key").strip() if isinstance(data.get("api_key"), str) else ""
             if status == 200 and raw_key:
-                tier = str(data.get("tier") or entry.get("plan") or "single_run").strip()
-                plan = str(data.get("plan") or entry.get("plan") or tier).strip()
-                livemode = bool(data.get("livemode", not is_sandbox_api_key(raw_key)))
-                mode = "live" if livemode and not is_sandbox_api_key(raw_key) else "sandbox"
-                quota_limit = int(data["quota_limit"]) if isinstance(data.get("quota_limit"), (int, float)) else None
-                quota_remaining = (
-                    int(data["quota_remaining"]) if isinstance(data.get("quota_remaining"), (int, float)) else quota_limit
+                _record_in_flight_secret(raw_key)
+                if raw_key not in in_flight_secrets:
+                    in_flight_secrets.append(raw_key)
+
+                # Finding #3: Strictly validate upstream fields before persisting or returning!
+                raw_tier = data.get("tier")
+                raw_plan = data.get("plan")
+                tier = (
+                    _validate_slug_field(raw_tier, in_flight_secrets)
+                    if raw_tier is not None
+                    else _validate_slug_field(str(entry.get("plan") or "single_run"), in_flight_secrets)
                 )
+                plan = (
+                    _validate_slug_field(raw_plan, in_flight_secrets)
+                    if raw_plan is not None
+                    else _validate_slug_field(str(entry.get("plan") or tier), in_flight_secrets)
+                )
+                raw_livemode = data.get("livemode")
+                if raw_livemode is not None and not isinstance(raw_livemode, bool):
+                    raise BillingApiError(
+                        safe_error_message("malformed_upstream_response"),
+                        status_code=502,
+                        error_code="malformed_upstream_response",
+                    )
+                livemode = raw_livemode if isinstance(raw_livemode, bool) else (not is_sandbox_api_key(raw_key))
+                mode = "live" if livemode and not is_sandbox_api_key(raw_key) else "sandbox"
+                quota_limit = _validate_optional_nonneg_strict_int(data, "quota_limit")
+                quota_remaining_opt = _validate_optional_nonneg_strict_int(data, "quota_remaining")
+                quota_remaining = quota_remaining_opt if quota_remaining_opt is not None else quota_limit
                 activated_at = int(time.time())
 
-                # B1 + H4 + M3: Commit key record AND remove pending checkout in ONE atomic vault write!
+                # B1 + H4 + M3 + Finding #5: Commit key record AND remove (entry_origin, sid) in ONE atomic write!
                 with _vault_lock(cred_path) as (dir_fd, cred_name):
                     vault = _read_vault_unlocked(dir_fd, cred_name)
                     _upsert_key_record(
@@ -1547,26 +2055,31 @@ def redeem_pending_checkouts(
                             "activated_at": activated_at,
                         },
                     )
-                    drop = set(terminal_ids) | {sid}
+                    drop_pairs = set(terminal_pairs) | {(entry_origin, sid)}
                     vault["pending_checkouts"] = [
-                        p for p in vault.get("pending_checkouts") or [] if p.get("session_id") not in drop
+                        p
+                        for p in vault.get("pending_checkouts") or []
+                        if (p.get("issuer_origin"), p.get("session_id")) not in drop_pairs
                     ]
                     if mode == "live":
                         vault["api_url"] = entry_origin
                     _write_vault_unlocked(dir_fd, cred_name, vault)
 
-                return {
-                    "status": "activated",
-                    "session_id": sid,
-                    "tier": tier,
-                    "plan": plan,
-                    "mode": mode,
-                    "quota_limit": quota_limit,
-                    "quota_remaining": quota_remaining,
-                    "livemode": mode == "live",
-                    "key_preview": mask_api_key(raw_key),
-                    "credentials_path": str(cred_path),
-                }
+                return redact_sensitive_payload(
+                    {
+                        "status": "activated",
+                        "session_id": sid,
+                        "tier": tier,
+                        "plan": plan,
+                        "mode": mode,
+                        "quota_limit": quota_limit,
+                        "quota_remaining": quota_remaining,
+                        "livemode": mode == "live",
+                        "key_preview": mask_api_key(raw_key),
+                        "credentials_path": str(cred_path),
+                    },
+                    in_flight_secrets,
+                )
 
             if status == 202:
                 still_pending.append(entry)
@@ -1578,19 +2091,20 @@ def redeem_pending_checkouts(
                 ra = _parse_retry_after(resp_headers) or int(interval)
                 last_retry_after = max(last_retry_after or 0, ra)
                 still_pending.append(entry)
+                still_pending.extend(candidates[idx + 1 :])
                 break  # Respect IP rate limit immediately rather than hammering other sessions
 
             code = _extract_error_code(data, status)
             if code in TERMINAL_REDEEM_ERROR_CODES:
                 last_terminal_status = code
-                terminal_ids.append(sid)
+                terminal_pairs.append((entry_origin, sid))
                 continue
 
             # Non-terminal / ambiguous error (409, 5xx, etc.): NEVER discard the pending checkout!
             last_error_code = code
             still_pending.append(entry)
 
-        remaining_count = _prune_pending_sessions(cred_path, terminal_ids) if terminal_ids else len(still_pending)
+        remaining_count = _prune_pending_sessions(cred_path, terminal_pairs) if terminal_pairs else len(still_pending)
         if not still_pending:
             return {
                 "status": last_terminal_status or "expired",
@@ -1599,18 +2113,19 @@ def redeem_pending_checkouts(
             }
 
         remaining_time = deadline - time.monotonic()
-        # L1 partial: Preserve full Retry-After delay! If retry_after exceeds remaining local wait budget,
-        # return rate_limited immediately with full retry_after_seconds rather than truncating or sleeping past budget.
         if saw_rate_limit and (remaining_time <= 0 or (last_retry_after is not None and float(last_retry_after) > remaining_time)):
-            return {
-                "status": "rate_limited",
-                "retry_after_seconds": last_retry_after or 1,
-                "pending_count": len(still_pending),
-                "session_id": still_pending[0]["session_id"],
-                "plan": still_pending[0].get("plan"),
-                "message": safe_error_message("rate_limit_exceeded"),
-            }
-        if remaining_time <= 0:
+            return redact_sensitive_payload(
+                {
+                    "status": "rate_limited",
+                    "retry_after_seconds": last_retry_after or 1,
+                    "pending_count": len(still_pending),
+                    "session_id": still_pending[0]["session_id"],
+                    "plan": still_pending[0].get("plan"),
+                    "message": safe_error_message("rate_limit_exceeded"),
+                },
+                in_flight_secrets,
+            )
+        if remaining_time <= 0 or (sweep_deadline is not None and (sweep_deadline - time.monotonic()) <= 0):
             res: Dict[str, Any] = {
                 "status": "pending_payment",
                 "pending_count": len(still_pending),
@@ -1620,7 +2135,7 @@ def redeem_pending_checkouts(
             if last_error_code:
                 res["last_error_code"] = last_error_code
                 res["last_error"] = safe_error_message(last_error_code, "Temporary error verifying payment status.")
-            return res
+            return redact_sensitive_payload(res, in_flight_secrets)
 
         sleep_for = float(last_retry_after) if (saw_rate_limit and last_retry_after) else min(interval, remaining_time)
         time.sleep(max(0.01, sleep_for))

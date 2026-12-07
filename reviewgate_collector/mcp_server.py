@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from pydantic import StrictBool, StrictInt
+
 try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
@@ -15,10 +17,12 @@ from .billing_client import (
     AGENT_UPGRADE_HINT,
     BillingApiError,
     _collect_vault_secrets,
+    _get_in_flight_secrets,
     claim_trial_key,
     create_agent_payment_link,
     get_billing_status as _get_billing_status,
     read_vault,
+    redact_sensitive_payload,
     redact_sensitive_text,
     redeem_pending_checkouts,
     resolve_api_key_for_verdict,
@@ -73,6 +77,7 @@ _QUOTA_ALLOWLIST_KEYS = (
 
 def _known_secrets_for_redaction(extra: List[Optional[str]] | None = None) -> List[str]:
     secrets_list: List[str] = [s for s in (extra or []) if isinstance(s, str) and s.strip()]
+    secrets_list.extend(_get_in_flight_secrets())
     try:
         secrets_list.extend(_collect_vault_secrets(read_vault()))
     except Exception:
@@ -82,16 +87,7 @@ def _known_secrets_for_redaction(extra: List[Optional[str]] | None = None) -> Li
 
 def _redact_recursive(value: Any, known_secrets: List[str]) -> Any:
     """Recursively redact BOTH dictionary keys and string values against known secrets & token patterns (M1)."""
-    if isinstance(value, str):
-        return redact_sensitive_text(value, known_secrets)
-    if isinstance(value, list):
-        return [_redact_recursive(item, known_secrets) for item in value]
-    if isinstance(value, dict):
-        return {
-            redact_sensitive_text(str(k), known_secrets): _redact_recursive(v, known_secrets)
-            for k, v in value.items()
-        }
-    return value
+    return redact_sensitive_payload(value, known_secrets)
 
 
 def _sanitize_finding_list(items: Any, known_secrets: List[str]) -> List[Dict[str, Any]]:
@@ -149,9 +145,9 @@ def live_simulator_audit(
     app_name: Optional[str] = None,
     api_url: Optional[str] = None,
     api_key: Optional[str] = None,
-    include_cloud_verdict: Optional[bool] = None,
-    explore_tabs: bool = True,
-    mitm_seconds: int = 20,
+    include_cloud_verdict: Optional[StrictBool] = None,
+    explore_tabs: StrictBool = True,
+    mitm_seconds: StrictInt = 20,
     repo_path: Optional[str] = None,
     output_dir: Optional[str] = None,
 ) -> str:
@@ -242,7 +238,7 @@ def get_saved_audit(app_name: str, output_dir: Optional[str] = None) -> str:
 
 
 @mcp.tool()
-def claim_free_trial(owner: str = "mcp-agent", api_url: Optional[str] = None) -> str:
+def claim_free_trial(owner: str = "mcp-agent") -> str:
     """
     Claim a 3-run free ReviewGate Cloud Verdict trial key (no credit card required) and save it
     securely into ~/.reviewgate/credentials.json (0600). Never overwrites an active paid key and
@@ -250,7 +246,7 @@ def claim_free_trial(owner: str = "mcp-agent", api_url: Optional[str] = None) ->
     """
     known_secrets = _known_secrets_for_redaction()
     try:
-        res = claim_trial_key(owner=owner, api_url=api_url)
+        res = claim_trial_key(owner=owner)
     except ValueError:
         res = {
             "status": "error",
@@ -266,34 +262,60 @@ def claim_free_trial(owner: str = "mcp-agent", api_url: Optional[str] = None) ->
             "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
             "agent_upgrade_hint": AGENT_UPGRADE_HINT,
         }
+    known_secrets = _known_secrets_for_redaction(known_secrets)
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
 def create_payment_link(
     plan: str = "single_run",
-    api_url: Optional[str] = None,
-    sandbox: bool = False,
+    open_browser: StrictBool = True,
+    wait_seconds: StrictInt = 90,
 ) -> str:
     """
-    Generate a clickable Stripe / Apple Pay Checkout link right in chat with zero API-key copy-paste.
+    Create a Stripe / Apple Pay Checkout session with zero API-key copy-paste and optional
+    auto-open browser + same-turn automatic activation.
+
     Plans:
       - 'single_run': $3.90 one-time credit (1 Cloud Verdict run)
       - 'indie_pro': $29.00/month subscription (500 monthly Cloud Verdict runs)
 
-    Share the returned `checkout_url` with the user. As soon as they pay on phone or browser, call
-    `activate_paid_key()` OR simply re-run `live_simulator_audit()` to activate the paid key automatically.
+    Agent UX guidance:
+      1. Ask or confirm which plan the user wants (`single_run` $3.90 or `indie_pro` $29/mo)
+         BEFORE calling with `open_browser=True` so the browser opens with user consent.
+      2. By default (`open_browser=True, wait_seconds=90`), opens the official Stripe Checkout page
+         in the user's local browser and automatically polls up to `90s` (bounded `0..120`) for
+         Apple Pay / card completion.
+      3. If the returned JSON has `"status": "activated"`, IMMEDIATELY continue the user's audit/task
+         in this same turn without asking the user to type or confirm payment.
+      4. If `"status": "pending_payment"` (e.g., headless/SSH where `browser_opened` is `false`, or
+         payment took longer than `wait_seconds`), display `checkout_url` to the user; once paid,
+         `activate_paid_key()` or the next `live_simulator_audit()` activates it automatically.
     """
     known_secrets = _known_secrets_for_redaction()
     try:
-        res = create_agent_payment_link(plan=plan, api_url=api_url, sandbox=sandbox)
-    except ValueError as exc:
-        msg = "Invalid plan; expected one of: single_run, indie_pro." if "plan" in str(exc).lower() else (
-            "Invalid API URL; must be an https:// URL (or loopback http:// for local testing)."
+        res = create_agent_payment_link(
+            plan=plan,
+            open_browser=open_browser,
+            wait_seconds=wait_seconds,
         )
+    except ValueError as exc:
+        err_lower = str(exc).lower()
+        if "wait_seconds" in err_lower:
+            err_code = "invalid_wait_seconds"
+            msg = "Invalid wait_seconds; expected an integer between 0 and 120."
+        elif "open_browser" in err_lower:
+            err_code = "invalid_open_browser"
+            msg = "Invalid open_browser; expected a boolean."
+        elif "plan" in err_lower:
+            err_code = "invalid_plan"
+            msg = "Invalid plan; expected one of: single_run, indie_pro."
+        else:
+            err_code = "invalid_api_url"
+            msg = "Invalid API URL; must be an https:// URL (or loopback http:// for local testing)."
         res = {
             "status": "error",
-            "error": "invalid_plan" if "plan" in str(exc).lower() else "invalid_api_url",
+            "error": err_code,
             "status_code": 400,
             "message": msg,
         }
@@ -306,14 +328,14 @@ def create_payment_link(
         }
         if exc.retry_after is not None:
             res["retry_after_seconds"] = exc.retry_after
+    known_secrets = _known_secrets_for_redaction(known_secrets)
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
 def activate_paid_key(
-    session_id: str = "",
-    wait_seconds: int = 30,
-    api_url: Optional[str] = None,
+    session_id: Optional[str] = None,
+    wait_seconds: StrictInt = 45,
 ) -> str:
     """
     Poll and redeem a paid agent checkout session created by `create_payment_link()`.
@@ -325,15 +347,30 @@ def activate_paid_key(
         res = redeem_pending_checkouts(
             session_id=session_id,
             wait_seconds=wait_seconds,
-            api_url=api_url,
         )
-    except ValueError:
-        res = {
-            "status": "error",
-            "error": "invalid_api_url",
-            "status_code": 400,
-            "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
-        }
+    except ValueError as exc:
+        err_lower = str(exc).lower()
+        if "wait_seconds" in err_lower:
+            res = {
+                "status": "error",
+                "error": "invalid_wait_seconds",
+                "status_code": 400,
+                "message": "Invalid wait_seconds; expected an integer between 0 and 120.",
+            }
+        elif "session_id" in err_lower:
+            res = {
+                "status": "error",
+                "error": "invalid_session_id",
+                "status_code": 400,
+                "message": safe_error_message("invalid_session_id"),
+            }
+        else:
+            res = {
+                "status": "error",
+                "error": "invalid_api_url",
+                "status_code": 400,
+                "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+            }
     except BillingApiError as exc:
         res = {
             "status": "error",
@@ -346,14 +383,14 @@ def activate_paid_key(
 
 
 @mcp.tool()
-def get_billing_status(api_url: Optional[str] = None) -> str:
+def get_billing_status() -> str:
     """
     Inspect current ReviewGate billing tier, remaining cloud verdict quota, and pending checkouts.
     Automatically activates any paid pending checkout first; always masks API keys.
     """
     known_secrets = _known_secrets_for_redaction()
     try:
-        res = _get_billing_status(api_url=api_url, reveal_key=False)
+        res = _get_billing_status(reveal_key=False)
     except ValueError:
         res = {
             "status": "error",

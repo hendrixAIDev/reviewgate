@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reviewgate-ios-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "App Store Pre-Submission iOS Simulator & Privacy Audit CLI + MCP Server for Coding Agents"
 readme = "README.md"
 license = { text = "MIT" }
