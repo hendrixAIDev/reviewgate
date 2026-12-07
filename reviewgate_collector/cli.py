@@ -1,9 +1,11 @@
-"""ReviewGate CLI (`reviewgate doctor`, `reviewgate check <path-to-.app>`, `reviewgate billing ...`, `reviewgate mcp`, `reviewgate build-hook`)."""
+"""ReviewGate CLI (`reviewgate doctor`, `reviewgate check`, `reviewgate check-mac`, `reviewgate rescue`, `reviewgate billing ...`, `reviewgate mcp`, `reviewgate build-hook`)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -28,7 +30,20 @@ from .billing_client import (
     safe_error_message,
 )
 from .environment_doctor import EnvironmentSetupError, inspect_environment
+from .macos_notarization import (
+    VALID_DISTRIBUTION_CHANNELS,
+    MacOSBundleSecurityError,
+    _read_regular_file_bounded_nofollow,
+    _validate_user_path_syntax,
+    audit_macos_bundle,
+)
 from .proxy_hook.builder import ensure_proxy_hook_dylib
+from .rejection_rescue import (
+    VALID_RESCUE_FRAMEWORKS,
+    VALID_RESCUE_PLATFORMS,
+    RejectionRescueValidationError,
+    run_rejection_rescue,
+)
 from .simulator_runner import run_bundle_audit
 
 
@@ -97,6 +112,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         macho_ok = report["ready_for_static_macho_audit"]
         macho_status = ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in macho.items())
         print(f"[{'OK' if macho_ok else 'FAIL'}] Mach-O Tools: {macho_status}")
+
+        mac_sign = report.get("macos_signing_tools") or {}
+        if mac_sign:
+            mac_sign_ok = all(mac_sign.values())
+            mac_sign_status = ", ".join(f"{k}={'yes' if v else 'no'}" for k, v in mac_sign.items())
+            print(f"[{'OK' if mac_sign_ok else 'OPTIONAL'}] macOS Signing Tools: {mac_sign_status}")
 
         mitm_tag = "OK" if mitm.get("mitmdump_installed") else "OPTIONAL"
         print(f"[{mitm_tag}] mitmdump: {'installed' if mitm.get('mitmdump_installed') else 'not installed'} ({mitm.get('note')})")
@@ -446,6 +467,176 @@ def _cmd_billing_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_mac(args: argparse.Namespace) -> int:
+    try:
+        report = audit_macos_bundle(
+            bundle_path=args.bundle_path,
+            notarytool_log_path=args.notary_log,
+            distribution_channel=args.channel,
+            submit_to_cloud=bool(args.cloud),
+            api_url=args.api_url,
+            api_key=args.api_key,
+        )
+    except MacOSBundleSecurityError as exc:
+        payload = redact_sensitive_payload(exc.to_payload(), _cli_known_secrets())
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"\n[ReviewGate macOS Audit Error ({payload['error']})]: {payload['message']}", file=sys.stderr)
+        return 1
+    except EnvironmentSetupError as exc:
+        payload = redact_sensitive_payload(exc.to_mcp_payload(), _cli_known_secrets())
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            _print_environment_setup_error(exc)
+        return 3
+    except (ValueError, BillingApiError) as exc:
+        err_code, msg = _cli_safe_error(exc)
+        if args.json:
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"\n[ReviewGate macOS Audit Error ({err_code})]: {msg}", file=sys.stderr)
+        return 4
+    except Exception:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "error": "macos_notarization_audit_failed",
+                        "message": "macOS notarization audit failed due to an unexpected internal or filesystem error.",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(
+                "\n[ReviewGate macOS Audit Error (macos_notarization_audit_failed)]: "
+                "macOS notarization audit failed due to an unexpected internal or filesystem error.",
+                file=sys.stderr,
+            )
+        return 1
+
+    report = redact_sensitive_payload(report, _cli_known_secrets())
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(f"\n=== ReviewGate macOS Notarization Audit: {report.get('bundle_name')} ===")
+        print(f"Framework:     {report.get('framework')} | Channel: {report.get('distribution_channel')}")
+        print(f"Overall:       {report.get('overall_status')} (blockers={report.get('blocker_count', 0)}, warnings={report.get('warning_count', 0)})")
+        main_s = report.get("main_signing") or report.get("signing") or {}
+        print(
+            f"Signing:       authority={main_s.get('signing_authority_class')} | team={main_s.get('team_identifier') or 'none'} "
+            f"| runtime={main_s.get('hardened_runtime')} | timestamp={main_s.get('has_secure_timestamp')}"
+        )
+        print(f"Stapler:       {report.get('stapler_status')} | Gatekeeper: {report.get('gatekeeper_status')}")
+        for f in report.get("findings") or []:
+            print(f"  - [{f.get('severity')}] ({f.get('code')}) {f.get('title')} [{f.get('path')}]")
+            print(f"      Fix: {f.get('fix_recipe')}")
+        if report.get("cloud_status") == "completed" and isinstance(report.get("cloud_verdict"), dict):
+            cv = report["cloud_verdict"]
+            print(f"\nCloud Verdict: {cv.get('verdict_id')} (strategy={cv.get('strategy')}, provider={cv.get('provider_used')})")
+        elif report.get("cloud_status") == "payment_required_or_trial_available":
+            print("\nCloud synthesis skipped (no active API key). Run `reviewgate billing trial` for 3 free cloud runs.")
+
+    return 2 if report.get("overall_status") == "BLOCKER" else 0
+
+
+def _read_rejection_text_file(file_path: str) -> str:
+    syntax_path = _validate_user_path_syntax(file_path, field_name="file")
+    try:
+        raw_bytes = _read_regular_file_bounded_nofollow(
+            syntax_path,
+            max_bytes=65_536,
+            too_large_code="rejection_text_too_long",
+            invalid_file_code="invalid_file",
+        )
+    except MacOSBundleSecurityError as exc:
+        raise RejectionRescueValidationError(exc.error_code, exc.message, status_code=exc.status_code)
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RejectionRescueValidationError("invalid_file", "Unable to read rejection notice file as UTF-8 text.")
+
+
+def _cmd_rescue(args: argparse.Namespace) -> int:
+    try:
+        if args.file:
+            rejection_text = _read_rejection_text_file(args.file)
+        else:
+            rejection_text = str(args.text or "")
+
+        report = run_rejection_rescue(
+            rejection_text=rejection_text,
+            framework=args.framework,
+            platform=args.platform,
+            bundle_path=args.bundle or "",
+            submit_to_cloud=not bool(args.local_only),
+            api_url=args.api_url,
+            api_key=args.api_key,
+        )
+    except (RejectionRescueValidationError, MacOSBundleSecurityError) as exc:
+        payload = redact_sensitive_payload(exc.to_payload(), _cli_known_secrets())
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"\n[ReviewGate Rescue Error ({payload['error']})]: {payload['message']}", file=sys.stderr)
+        return 1
+    except (ValueError, BillingApiError) as exc:
+        err_code, msg = _cli_safe_error(exc)
+        if args.json:
+            print(json.dumps({"status": "error", "error": err_code, "message": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"\n[ReviewGate Rescue Error ({err_code})]: {msg}", file=sys.stderr)
+        return 4
+    except Exception:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "error": "rejection_rescue_failed",
+                        "message": "Rejection rescue failed due to an unexpected internal or filesystem error.",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(
+                "\n[ReviewGate Rescue Error (rejection_rescue_failed)]: "
+                "Rejection rescue failed due to an unexpected internal or filesystem error.",
+                file=sys.stderr,
+            )
+        return 1
+
+    report = redact_sensitive_payload(report, _cli_known_secrets())
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(f"\n=== ReviewGate Rejection Rescue ({report.get('platform')}/{report.get('framework')}) ===")
+        print(f"Mode:          {report.get('mode')} | Cloud: {report.get('cloud_status')}")
+        print(f"Strategy:      {report.get('strategy')}")
+        matched = report.get("matched_guidelines") or []
+        print(f"Matched Rules: {', '.join(m.get('code', '') for m in matched)}")
+        print(f"\nRoot Cause:\n  {report.get('root_cause_analysis')}")
+        print("\nAgent Fix Plan:")
+        for step in report.get("agent_fix_plan") or []:
+            files = ", ".join(step.get("target_files") or [])
+            print(f"  {step.get('step')}. [{step.get('guideline')}] {step.get('title')} ({files})")
+            print(f"     {step.get('action')}")
+        if report.get("resolution_center_reply_draft"):
+            print(f"\n--- Resolution Center Reply Draft ---\n{report['resolution_center_reply_draft']}")
+        if report.get("cloud_status") == "payment_required_or_trial_available":
+            print(
+                "\nTip: Claim 3 free Cloud Rescue runs with `reviewgate billing trial` or buy credits with "
+                "`reviewgate billing checkout --plan single_run`."
+            )
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_server
 
@@ -466,7 +657,7 @@ def _cmd_build_hook(args: argparse.Namespace) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="reviewgate",
-        description="ReviewGate — AI App Store Pre-Submission Simulator & Verdict CLI",
+        description="ReviewGate — Unified Apple Release & Rejection Gate CLI (iOS Simulator + macOS Notarization + Rejection Rescue)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -499,6 +690,50 @@ def main(argv=None) -> int:
     p_check.add_argument("--provider", default=None, help="Optional VLM provider override")
     p_check.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     p_check.set_defaults(func=_cmd_check)
+
+    p_check_mac = sub.add_parser(
+        "check-mac",
+        help="Read-only macOS Desktop signing, notarization, entitlements, arch & Sparkle audit",
+    )
+    p_check_mac.add_argument("bundle_path", help="Path to macOS .app, .dmg, .pkg, or .zip bundle")
+    p_check_mac.add_argument("--notary-log", default=None, help="Optional `xcrun notarytool log` JSON path")
+    p_check_mac.add_argument(
+        "--channel",
+        choices=list(VALID_DISTRIBUTION_CHANNELS),
+        default="developer_id",
+        help="Target macOS distribution channel (default: developer_id)",
+    )
+    p_check_mac.add_argument("--cloud", action="store_true", help="Submit scrubbed summary for Cloud synthesis")
+    p_check_mac.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_check_mac.add_argument("--api-key", default=None, help="Optional ReviewGate API key override")
+    p_check_mac.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
+    p_check_mac.set_defaults(func=_cmd_check_mac)
+
+    p_rescue = sub.add_parser(
+        "rescue",
+        help="Diagnose an Apple App Store or macOS Notary rejection notice with fix plan + reply draft",
+    )
+    src_group = p_rescue.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--text", default=None, help="Apple rejection notice text")
+    src_group.add_argument("--file", default=None, help="Path to UTF-8 file containing Apple rejection notice")
+    p_rescue.add_argument("--bundle", default=None, help="Optional local .app/.dmg/.pkg/.zip for binary evidence")
+    p_rescue.add_argument(
+        "--framework",
+        choices=list(VALID_RESCUE_FRAMEWORKS),
+        default="swiftui",
+        help="Target Apple app framework (default: swiftui)",
+    )
+    p_rescue.add_argument(
+        "--platform",
+        choices=list(VALID_RESCUE_PLATFORMS),
+        default="ios",
+        help="Target Apple platform (default: ios)",
+    )
+    p_rescue.add_argument("--local-only", action="store_true", help="Run offline deterministic classifier only")
+    p_rescue.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_rescue.add_argument("--api-key", default=None, help="Optional ReviewGate API key override")
+    p_rescue.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
+    p_rescue.set_defaults(func=_cmd_rescue)
 
     p_billing = sub.add_parser("billing", help="Zero-copy-paste free trial & Stripe / Apple Pay key management")
     b_sub = p_billing.add_subparsers(dest="billing_command", required=True)

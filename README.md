@@ -1,15 +1,16 @@
-# ReviewGate
+# ReviewGate (v0.3.0)
 
-**App Store Pre-Submission iOS Simulator & Privacy Audit CLI + MCP Server for Coding Agents.**
+**Unified Apple Release & Rejection Gate (iOS + macOS) CLI + MCP Server for Coding Agents.**
 
 Live Showcase & Docs: **https://reviewgate-4in.pages.dev**
 
-ReviewGate gives indie iOS developers and coding agents (Claude Code, Codex, Cursor) automated pre-submission visibility before submitting to App Store Connect:
+ReviewGate gives indie iOS & macOS developers and coding agents (Claude Code, Codex, Cursor) automated pre-submission checks and live rejection rescue sharing one API-key vault and Zero-Typing Agentic Stripe Checkout:
 
-- **6-Viewport 3-Simulator Matrix (`Light / Dark / 200% Dynamic Type`)** — Boots `iPhone SE (3rd gen)`, `iPhone 16 Pro Max`, and `iPad Air 11-inch`, captures 6 sampled viewports into a contact sheet, and safely explores read-only `UITabBarController` tabs (`--explore-tabs`).
-- **Pre-ATT MITM Network Audit (`Guideline 5.1.2`)** — Auto-compiles native `libSimProxyHook.dylib` (`DYLD_INSERT_LIBRARIES`) + `mitmdump` to catch cold-boot outbound tracking beacons before ATT consent.
-- **Mach-O & Embedded `.appex`/`.framework` `ITMS-91053` Scanner** — Scans main binaries and embedded extensions for Required-Reason API gaps vs `PrivacyInfo.xcprivacy`, `Info.plist` usage strings, StoreKit 2 / Paywall compliance, and account-deletion signals.
-- **Optional Cloud Verdict Oracle (3 Free Runs)** — Optional Guideline-indexed VLM + deterministic verdict API (`https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev`) returning `REJECTION_RISK` vs `QUALITY_WARNING` and a ready-to-apply `agent_fix_prompt` (`$3.90/run` pay-as-you-go or `$29/month` Indie Pro — see [Pricing](https://reviewgate-4in.pages.dev/#pricing)).
+- **iOS 6-Viewport 3-Simulator Matrix (`Light / Dark / 200% Dynamic Type`)** — Boots `iPhone SE (3rd gen)`, `iPhone 16 Pro Max`, and `iPad Air 11-inch`, captures 6 sampled viewports into a contact sheet, and safely explores read-only `UITabBarController` tabs (`--explore-tabs`).
+- **Pre-ATT MITM Network Audit (`Guideline 5.1.2`) & `ITMS-91053` Scanner** — Auto-compiles native `libSimProxyHook.dylib` + `mitmdump` to catch cold-boot tracking beacons before ATT consent, and scans main binaries and embedded `.appex`/`.framework` targets for Required-Reason API gaps vs `PrivacyInfo.xcprivacy`.
+- **macOS Desktop Notarization & Release Audit (`check-mac` / `macos_notarization_audit`)** — Read-only inside-out signing audit for Electron, Tauri, Flutter, PyInstaller, Wails, and native SwiftUI/AppKit `.app`, `.dmg`, `.pkg`, and `.zip` artifacts: catches unsigned nested `.node`/`.dylib`/`.so`/helper binaries (without `--deep` masking), missing Hardened Runtime or Secure Timestamp, `get-task-allow`, Electron JIT & library-validation crash conflicts, Universal `arm64`/`x86_64` slice mismatches, Sparkle 2 EdDSA/HTTPS issues, and translates `xcrun notarytool log` JSON.
+- **App Store & Notary Rejection Rescue (`rescue` / `rescue_rejection`)** — Paste any Apple rejection notice (`2.1`, `2.3`, `2.5.2`, `3.1.1`, `3.1.2`, `4.0`, `4.2`, `4.2.2`, `4.2.6`, `4.3`, `4.8`, `5.1.1`, `5.1.1(v)`, `5.1.2`, `ITMS-9xxxx`, or macOS Notary) to get a strategy call (`CODE_CHANGE_REQUIRED` vs `APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION` vs `HYBRID_CODE_AND_REPLY`), concrete framework-specific `agent_fix_plan`, verification checklist, and Resolution Center reply draft.
+- **Optional Cloud Verdict & Rescue Oracle (3 Free Runs)** — Optional Guideline-indexed Cloud API (`https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev`) (`$3.90/run` pay-as-you-go or `$29/month` Indie Pro — see [Pricing](https://reviewgate-4in.pages.dev/#pricing)).
 
 > ReviewGate strictly consumes pre-built `iphonesimulator` `.app` bundles (e.g., from Xcode DerivedData or `xcodebuild -sdk iphonesimulator`) — it never modifies your project or compiles raw git repos.
 
@@ -49,6 +50,14 @@ reviewgate build-hook
 
 # Run local static + pre-ATT MITM + 6-viewport simulator audit
 reviewgate check /path/to/MyApp.app --explore-tabs
+
+# Run read-only macOS Desktop Notarization & inside-out signing audit
+reviewgate check-mac /path/to/MyDesktopApp.app --channel developer_id
+reviewgate check-mac /path/to/MyDesktopApp.dmg --notary-log ./notary_log.json --cloud
+
+# Diagnose an App Store or macOS Notary rejection notice
+reviewgate rescue --text "Guideline 4.2 - Minimum Functionality..." --framework swiftui
+reviewgate rescue --file ./apple_rejection.txt --bundle /path/to/MyApp.app --platform ios
 ```
 
 ### 2. Optional Cloud Guideline Verdict & Zero-Copy-Paste Agentic Checkout (3 Free Runs)
@@ -146,10 +155,12 @@ You can also pass `REVIEWGATE_API_KEY` directly in `env` for headless/CI setups:
 }
 ```
 
-Exposed MCP tools:
-- `check_environment(create_missing_devices?)` — Inspect macOS, Xcode, iOS Simulator runtime/device form-factor coverage (`iPhone SE`, `iPhone Pro Max`, `iPad Air`), and Mach-O tool readiness with actionable remediation steps (optional `create_missing_devices=true` safely creates missing standard simulator slots via `xcrun simctl create`).
+Exposed MCP tools (10):
+- `check_environment(create_missing_devices?)` — Inspect macOS, Xcode, iOS Simulator runtime/device form-factor coverage (`iPhone SE`, `iPhone Pro Max`, `iPad Air`), Mach-O tools, and macOS signing/notarization tool readiness with actionable remediation steps (optional `create_missing_devices=true` safely creates missing standard simulator slots via `xcrun simctl create`).
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
 - `live_simulator_audit(app_bundle_path, ..., include_cloud_verdict?)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, automatic pending-checkout redemption, and optional Cloud Verdict API check.
+- `macos_notarization_audit(bundle_path, notarytool_log_path?, distribution_channel?, submit_to_cloud?)` — Read-only macOS desktop signing, Hardened Runtime, Secure Timestamp, entitlements conflict, Universal binary slice, stapler, Sparkle 2, and `notarytool` log audit.
+- `rescue_rejection(rejection_text, framework?, platform?, bundle_path?, submit_to_cloud?)` — App Store & macOS Notary rejection precedent classifier, strategy call, framework-specific `agent_fix_plan`, verification checklist, and Resolution Center reply draft.
 - `get_saved_audit(app_name, output_dir?)` — Retrieve previously saved JSON audit reports.
 - `claim_free_trial(owner?)` — Claim 3 free cloud runs into `~/.reviewgate/credentials.json` (`0600`) without exposing the raw key.
 - `create_payment_link(plan?, open_browser?, wait_seconds?)` — Validate & auto-open an official Stripe / Apple Pay checkout link (`single_run` or `indie_pro`) in the local browser for trusted local-config issuers and poll up to `wait_seconds` (`0..120`, default `90s`) for same-turn activation, falling back immediately to `checkout_url` if headless/SSH.

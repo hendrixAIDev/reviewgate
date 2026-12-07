@@ -40,6 +40,11 @@ MITM_OPTIONAL_NOTE = "Optional — used for cold-launch pre-ATT network capture"
 XCODE_SELECT_BIN = "/usr/bin/xcode-select"
 XCRUN_BIN = "/usr/bin/xcrun"
 CODESIGN_BIN = "/usr/bin/codesign"
+SPCTL_BIN = "/usr/sbin/spctl"
+LIPO_BIN = "/usr/bin/lipo"
+PKGUTIL_BIN = "/usr/sbin/pkgutil"
+HDIUTIL_BIN = "/usr/bin/hdiutil"
+DISKUTIL_BIN = "/usr/sbin/diskutil"
 OTOOL_BIN = "/usr/bin/otool"
 NM_BIN = "/usr/bin/nm"
 STRINGS_BIN = "/usr/bin/strings"
@@ -66,6 +71,11 @@ _VALID_APPLE_TOOL_NAMES: Tuple[str, ...] = (
     "xcode-select",
     "xcrun",
     "codesign",
+    "spctl",
+    "lipo",
+    "pkgutil",
+    "hdiutil",
+    "diskutil",
     "otool",
     "nm",
     "strings",
@@ -1695,6 +1705,66 @@ def select_simulator_devices(
     }
 
 
+def _is_trusted_developer_subtool(candidate: Path) -> bool:
+    """Verify a non-symlink regular executable inside a validated Xcode or CommandLineTools directory."""
+    try:
+        raw = str(candidate)
+        if not raw or "\x00" in raw or not candidate.is_absolute() or ".." in candidate.parts:
+            return False
+        if _is_temp_path(raw):
+            return False
+        if not _validate_canonical_dir_chain(candidate.parent):
+            return False
+        fst = os.lstat(candidate)
+        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            return False
+        if fst.st_uid not in _allowed_owner_uids() or bool(fst.st_mode & 0o022):
+            return False
+        return bool(fst.st_mode & 0o111) and os.access(candidate, os.X_OK)
+    except OSError:
+        return False
+
+
+def _check_macos_signing_tools(
+    is_macos: bool,
+    developer_dir: Optional[str],
+    clt_present: bool,
+) -> Dict[str, bool]:
+    """Non-blocking availability check for macOS signing, Gatekeeper, and notarization tools."""
+    if not is_macos:
+        return {
+            "codesign": False,
+            "spctl": False,
+            "notarytool": False,
+            "stapler": False,
+        }
+
+    codesign_ok = _is_trusted_system_executable(CODESIGN_BIN)
+    spctl_ok = _is_trusted_system_executable(SPCTL_BIN)
+    xcrun_ok = _is_trusted_system_executable(XCRUN_BIN)
+
+    roots: List[Path] = []
+    if developer_dir:
+        roots.append(Path(developer_dir))
+    if clt_present:
+        roots.append(Path(APPLE_CLT_DIR))
+
+    def _has_xcrun_subtool(name: str) -> bool:
+        if not xcrun_ok or not roots:
+            return False
+        for root in roots:
+            if _is_trusted_developer_subtool(root / "usr" / "bin" / name):
+                return True
+        return False
+
+    return {
+        "codesign": codesign_ok,
+        "spctl": spctl_ok,
+        "notarytool": _has_xcrun_subtool("notarytool"),
+        "stapler": _has_xcrun_subtool("stapler"),
+    }
+
+
 def _check_macho_tools(is_macos: bool, developer_dir: Optional[str], clt_present: bool) -> Dict[str, bool]:
     if not is_macos:
         return {"otool": False, "nm": False, "strings": False}
@@ -1750,6 +1820,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
                 "missing_slots": list(REQUIRED_SIMULATOR_SLOTS),
             },
             "macho_tools": {"otool": False, "nm": False, "strings": False},
+            "macos_signing_tools": _check_macos_signing_tools(False, None, False),
             "mitm_proxy": mitm_info,
             "remediation_steps": os_err.remediation_steps,
         }
@@ -1761,6 +1832,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
     clt_present = bool(xcode_status.get("clt_present"))
 
     macho_tools = _check_macho_tools(is_macos=True, developer_dir=dev_dir, clt_present=clt_present)
+    macos_signing_tools = _check_macos_signing_tools(is_macos=True, developer_dir=dev_dir, clt_present=clt_present)
     ready_static = all(macho_tools.values())
 
     xcode_info = {
@@ -1788,6 +1860,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
                 "missing_slots": list(REQUIRED_SIMULATOR_SLOTS),
             },
             "macho_tools": macho_tools,
+            "macos_signing_tools": macos_signing_tools,
             "mitm_proxy": mitm_info,
             "remediation_steps": xc_err.remediation_steps,
         }
@@ -1810,6 +1883,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
                 "error_code": sim_err.code,
             },
             "macho_tools": macho_tools,
+            "macos_signing_tools": macos_signing_tools,
             "mitm_proxy": mitm_info,
             "remediation_steps": sim_err.remediation_steps,
         }
@@ -1836,6 +1910,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
                 "runtimes_error_code": sim_err.code,
             },
             "macho_tools": macho_tools,
+            "macos_signing_tools": macos_signing_tools,
             "mitm_proxy": mitm_info,
             "remediation_steps": sim_err.remediation_steps,
         }
@@ -1973,6 +2048,7 @@ def inspect_environment(*, create_missing_devices: bool = False) -> Dict[str, An
         "xcode": xcode_info,
         "ios_simulator": sim_info,
         "macho_tools": macho_tools,
+        "macos_signing_tools": macos_signing_tools,
         "mitm_proxy": mitm_info,
         "remediation_steps": remediation_steps,
     }

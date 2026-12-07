@@ -109,6 +109,11 @@ KNOWN_UPSTREAM_ERROR_CODES = frozenset(
         "sandbox_key_not_allowed_for_live_vlm",
         "run_in_progress",
         "vlm_evaluation_failed",
+        "rescue_evaluation_failed",
+        "subscription_inactive",
+        "subscription_expired",
+        "payload_too_large",
+        "reservation_expired",
         "network_error",
         "cross_origin_redirect",
         "too_many_pending_checkouts",
@@ -161,6 +166,11 @@ SAFE_ERROR_MESSAGES: Dict[str, str] = {
     "invalid_session_id": "Invalid Stripe Checkout session_id.",
     "invalid_checkout_url": "Billing server returned an untrusted or invalid Stripe Checkout URL.",
     "malformed_upstream_response": "Upstream billing service returned a malformed response.",
+    "rescue_evaluation_failed": "Cloud Rescue evaluation failed (quota refunded). Retry shortly.",
+    "subscription_inactive": "This subscription API key is currently inactive.",
+    "subscription_expired": "This subscription billing period has expired. Please renew to continue.",
+    "payload_too_large": "Request payload exceeded the maximum allowed size.",
+    "reservation_expired": "Run reservation expired before completion; please retry.",
     "upstream_request_failed": "ReviewGate billing request failed.",
 }
 

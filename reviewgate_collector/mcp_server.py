@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import StrictBool, StrictInt
+from pydantic import StrictBool, StrictInt, StrictStr, StringConstraints
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -29,7 +29,18 @@ from .billing_client import (
     safe_error_message,
 )
 from .environment_doctor import EnvironmentSetupError, inspect_environment
+from .macos_notarization import (
+    VALID_DISTRIBUTION_CHANNELS,
+    MacOSBundleSecurityError,
+    audit_macos_bundle,
+)
 from .privacy_storekit_rules import run_static_bundle_audit
+from .rejection_rescue import (
+    VALID_RESCUE_FRAMEWORKS,
+    VALID_RESCUE_PLATFORMS,
+    RejectionRescueValidationError,
+    run_rejection_rescue,
+)
 from .simulator_runner import run_bundle_audit
 
 mcp = FastMCP("reviewgate-mcp")
@@ -466,6 +477,235 @@ def get_billing_status() -> str:
             "error": "invalid_api_url",
             "status_code": 400,
             "message": "Invalid API URL; must be an https:// URL (or loopback http:// for local testing).",
+        }
+    known_secrets = _known_secrets_for_redaction(known_secrets)
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def macos_notarization_audit(
+    bundle_path: Annotated[StrictStr, StringConstraints(min_length=1, max_length=4096)],
+    notarytool_log_path: Annotated[StrictStr, StringConstraints(max_length=4096)] = "",
+    distribution_channel: Literal["developer_id", "mac_app_store"] = "developer_id",
+    submit_to_cloud: StrictBool = False,
+) -> str:
+    """
+    Read-only macOS Desktop Signing, Notarization & Distribution Pre-Check (Electron, Tauri, Flutter,
+    PyInstaller, Wails, and native SwiftUI/AppKit `.app`, `.dmg`, `.pkg`, or `.zip`).
+
+    Performs inside-out nested Mach-O signing audits (`.node`, `.dylib`, `.so`, helper `.app`s without
+    `--deep` masking), checks Hardened Runtime + Secure Timestamp, detects `get-task-allow` and
+    Electron JIT / library-validation crash-on-launch conflicts, validates Universal Binary (`arm64`/`x86_64`)
+    slice consistency, checks `xcrun stapler validate`, Gatekeeper `spctl`, Sparkle 2 EdDSA/HTTPS, and
+    optionally translates Apple `xcrun notarytool log` JSON into framework-specific fix recipes.
+
+    Set `submit_to_cloud=True` to additionally run ReviewGate Cloud synthesis using your active API key /
+    free trial credit (or receive Zero-Typing Agentic Checkout guidance if no key is configured).
+    """
+    known_secrets = _known_secrets_for_redaction()
+    if type(submit_to_cloud) is not bool:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_submit_to_cloud",
+                "status_code": 400,
+                "message": "Invalid submit_to_cloud; expected a boolean.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(distribution_channel, str) or distribution_channel not in VALID_DISTRIBUTION_CHANNELS:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_distribution_channel",
+                "status_code": 400,
+                "message": "Invalid distribution_channel; expected 'developer_id' or 'mac_app_store'.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(bundle_path, str) or not bundle_path.strip() or len(bundle_path) > 4096:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_bundle_path",
+                "status_code": 400,
+                "message": "Invalid bundle_path; expected a non-empty path string (<= 4096 chars).",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(notarytool_log_path, str) or len(notarytool_log_path) > 4096:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_notarytool_log_path",
+                "status_code": 400,
+                "message": "Invalid notarytool_log_path; expected a string (<= 4096 chars).",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    try:
+        res = audit_macos_bundle(
+            bundle_path=bundle_path,
+            notarytool_log_path=notarytool_log_path or None,
+            distribution_channel=distribution_channel,
+            submit_to_cloud=submit_to_cloud,
+        )
+    except MacOSBundleSecurityError as exc:
+        res = exc.to_payload()
+    except EnvironmentSetupError as exc:
+        res = exc.to_mcp_payload()
+    except ValueError:
+        res = {
+            "status": "error",
+            "error": "invalid_api_url",
+            "status_code": 400,
+            "message": "Invalid API URL or input parameter.",
+        }
+    except BillingApiError as exc:
+        res = {
+            "status": "error",
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
+            "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+        }
+    except Exception:
+        res = {
+            "status": "error",
+            "error": "macos_notarization_audit_failed",
+            "status_code": 500,
+            "message": "macOS notarization audit failed due to an unexpected internal error.",
+        }
+    known_secrets = _known_secrets_for_redaction(known_secrets)
+    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def rescue_rejection(
+    rejection_text: Annotated[StrictStr, StringConstraints(min_length=1, max_length=16000)],
+    framework: Literal[
+        "swiftui",
+        "uikit",
+        "expo",
+        "react_native",
+        "flutter",
+        "flutter_macos",
+        "electron",
+        "tauri",
+        "pyinstaller",
+        "wails",
+        "native_macos",
+    ] = "swiftui",
+    platform: Literal["ios", "macos"] = "ios",
+    bundle_path: Annotated[StrictStr, StringConstraints(max_length=4096)] = "",
+    submit_to_cloud: StrictBool = True,
+) -> str:
+    """
+    App Store & macOS Notary Rejection Rescue: paste an Apple rejection notice (Guideline 2.1, 2.3,
+    2.5.2, 3.1.1, 3.1.2, 4.0, 4.2, 4.2.2, 4.2.6, 4.3, 4.8, 5.1.1, 5.1.1(v), 5.1.2, ITMS-9xxxx,
+    or macOS Notary failure) to get:
+      - Exact matched guidelines & 2026 precedent archetypes
+      - Strategy call (`CODE_CHANGE_REQUIRED` vs `APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION` vs `HYBRID_CODE_AND_REPLY`)
+      - Concrete framework-specific `agent_fix_plan` file/code tasks & verification checklist
+      - Ready-to-edit App Review Resolution Center reply draft
+
+    Optionally pass `bundle_path` on macOS to attach hard read-only binary/signing/manifest evidence.
+    When `submit_to_cloud=True` and no API key is configured yet, returns the instant local deterministic
+    preview plus Zero-Typing Agentic Checkout guidance (`claim_free_trial` / `create_payment_link`).
+    """
+    known_secrets = _known_secrets_for_redaction()
+    if type(submit_to_cloud) is not bool:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_submit_to_cloud",
+                "status_code": 400,
+                "message": "Invalid submit_to_cloud; expected a boolean.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(platform, str) or platform not in VALID_RESCUE_PLATFORMS:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_platform",
+                "status_code": 400,
+                "message": "Invalid platform; expected 'ios' or 'macos'.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(framework, str) or framework not in VALID_RESCUE_FRAMEWORKS:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_framework",
+                "status_code": 400,
+                "message": "Invalid framework identifier.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(rejection_text, str) or not rejection_text.strip() or len(rejection_text) > 16000:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_rejection_text",
+                "status_code": 400,
+                "message": "Invalid rejection_text; expected a non-empty string (<= 16000 chars).",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if not isinstance(bundle_path, str) or len(bundle_path) > 4096:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "invalid_bundle_path",
+                "status_code": 400,
+                "message": "Invalid bundle_path; expected a string (<= 4096 chars).",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    try:
+        res = run_rejection_rescue(
+            rejection_text=rejection_text,
+            framework=framework,
+            platform=platform,
+            bundle_path=bundle_path,
+            submit_to_cloud=submit_to_cloud,
+        )
+    except RejectionRescueValidationError as exc:
+        res = exc.to_payload()
+    except ValueError:
+        res = {
+            "status": "error",
+            "error": "invalid_api_url",
+            "status_code": 400,
+            "message": "Invalid API URL or input parameter.",
+        }
+    except BillingApiError as exc:
+        res = {
+            "status": "error",
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(safe_error_message(exc.error_code), known_secrets),
+            "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+        }
+    except Exception:
+        res = {
+            "status": "error",
+            "error": "rejection_rescue_failed",
+            "status_code": 500,
+            "message": "Rejection rescue failed due to an unexpected internal error.",
         }
     known_secrets = _known_secrets_for_redaction(known_secrets)
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)

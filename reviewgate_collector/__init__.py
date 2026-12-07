@@ -1,11 +1,11 @@
-"""ReviewGate open-source local/CI iOS Simulator collector, CLI, and MCP server."""
+"""ReviewGate — Unified Apple Release & Rejection Gate CLI and MCP server (iOS + macOS)."""
 
 from __future__ import annotations
 
 import os
 from typing import Optional
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 DEFAULT_REVIEWGATE_API_URL = "https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev"
 

@@ -260,6 +260,8 @@ jobs:
                   "get_billing_status",
                   "get_saved_audit",
                   "live_simulator_audit",
+                  "macos_notarization_audit",
+                  "rescue_rejection",
                   "static_manifest_audit",
               ]
               if tools != expected_tools:
