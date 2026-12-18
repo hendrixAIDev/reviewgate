@@ -1,5 +1,7 @@
 # ReviewGate (v0.3.0)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-hendrixaidev-reviewgate-7c19b170/badge.svg)](https://www.tensorblock.co/mcp/servers/github-hendrixaidev-reviewgate-7c19b170)
+
 **Unified Apple Release & Rejection Gate (iOS + macOS) CLI + MCP Server for Coding Agents.**
 
 Live Showcase & Docs: **https://reviewgate-4in.pages.dev**
