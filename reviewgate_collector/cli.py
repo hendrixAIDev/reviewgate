@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from .macos_notarization import (
     _validate_user_path_syntax,
     audit_macos_bundle,
 )
+from .local_result import EXIT_CODES, headline_for_verdict, summarize_local_result
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .rejection_rescue import (
     VALID_RESCUE_FRAMEWORKS,
@@ -44,7 +46,13 @@ from .rejection_rescue import (
     RejectionRescueValidationError,
     run_rejection_rescue,
 )
-from .simulator_runner import run_bundle_audit
+from .simulator_runner import (
+    UNEXPECTED_ERROR_HINT,
+    AppBundleError,
+    SimulatorRunError,
+    run_bundle_audit,
+    unexpected_error_message,
+)
 
 
 def _print_environment_setup_error(exc: EnvironmentSetupError) -> None:
@@ -138,13 +146,41 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready_for_live_simulator_audit"] else 1
 
 
+def _print_local_result(local: dict) -> None:
+    for title, items in (
+        ("Fix before you submit", local["blockers"]),
+        ("Worth a look", local["warnings"]),
+        ("Didn't finish", local["incomplete_checks"]),
+        ("Skipped (optional)", local["skipped_optional_checks"]),
+    ):
+        if items:
+            print(f"\n{title}:")
+            for item in items:
+                print(f"  - {item}")
+
+
+def _print_check_error(args: argparse.Namespace, code: str, message: str, hint: str = "") -> None:
+    known = _cli_known_secrets()
+    message, hint = redact_sensitive_text(message, known), redact_sensitive_text(hint, known)
+    if args.json:
+        print(json.dumps({"status": "error", "error": code, "message": message, "hint": hint}, indent=2, ensure_ascii=False))
+        return
+    print(f"\n[ReviewGate Error ({code})]: {message}", file=sys.stderr)
+    if hint:
+        print(f"\n{hint}", file=sys.stderr)
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     include_cloud = False if args.local_only else None
-    primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
-        explicit_api_key=args.api_key,
-        explicit_api_url=args.api_url,
-        include_cloud_verdict=include_cloud,
-    )
+    try:
+        primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
+            explicit_api_key=args.api_key,
+            explicit_api_url=args.api_url,
+            include_cloud_verdict=include_cloud,
+        )
+    except (ValueError, BillingApiError) as exc:
+        _print_check_error(args, *_cli_safe_error(exc))
+        return 4
     if key_meta.get("auto_redeemed") and not args.json:
         info = key_meta.get("auto_redeemed_checkout") or {}
         print(
@@ -172,28 +208,54 @@ def _cmd_check(args: argparse.Namespace) -> int:
         else:
             _print_environment_setup_error(exc)
         return 3
+    except (AppBundleError, SimulatorRunError) as exc:
+        _print_check_error(args, exc.code, exc.message, exc.hint)
+        return 3 if isinstance(exc, SimulatorRunError) else 1
+    except subprocess.TimeoutExpired:
+        _print_check_error(
+            args,
+            "simulator_timeout",
+            "The simulator took too long to answer.",
+            "Close the Simulator app, run `reviewgate doctor`, then scan again.",
+        )
+        return 3
     except BillingApiError as exc:
+        local_report = exc.local_report
+        local = summarize_local_result(local_report) if local_report else None
         if args.json:
-            print(
-                json.dumps(
-                    {
-                        "error": exc.error_code,
-                        "status_code": exc.status_code,
-                        "message": str(exc),
-                        "detail": exc.detail,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
-            )
+            payload = {
+                "error": exc.error_code,
+                "status_code": exc.status_code,
+                "message": str(exc),
+                "detail": exc.detail,
+            }
+            if local_report and local:
+                payload["local_result"] = local
+                payload["artifact_dir"] = local_report["artifact_dir"]
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print(f"\n[ReviewGate Cloud Verdict Error (HTTP {exc.status_code})]: {exc}", file=sys.stderr)
-            print(
-                "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
-                "and automatically activate your paid key with zero copy-paste.",
-                file=sys.stderr,
-            )
+            if local_report and local:
+                print(f"\n=== ReviewGate Audit: {local_report['app_name']} ({local_report['bundle_id']}) ===")
+                print(f"Artifacts:     {local_report['artifact_dir']}")
+                print("\nThe local scan finished. Only the cloud verdict is missing.", flush=True)
+                _print_local_result(local)
+                print(f"\nLocal result: {local['headline']}", flush=True)
+            status = f" (HTTP {exc.status_code})" if exc.status_code else ""
+            print(f"\n[ReviewGate Cloud Verdict Error{status}]: {exc}", file=sys.stderr)
+            if exc.error_code == "quota_exceeded" or exc.status_code == 402:
+                print(
+                    "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
+                    "and automatically activate your paid key with zero copy-paste.",
+                    file=sys.stderr,
+                )
         return 4
+
+    except Exception as exc:
+        _print_check_error(args, "scan_failed", unexpected_error_message(exc), UNEXPECTED_ERROR_HINT)
+        return 1
+
+    local = summarize_local_result(report)
+    report["local_result"] = local
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -225,30 +287,24 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     print(f"  - [{c['guideline']}] {c['title']}: {c['evidence']}")
             if verdict.get("agent_fix_prompt"):
                 print(f"\n--- Agent Fix Prompt ---\n{verdict['agent_fix_prompt']}")
+            if local["skipped_optional_checks"]:
+                print("\nSkipped (optional):")
+                for item in local["skipped_optional_checks"]:
+                    print(f"  - {item}")
+            print(f"\nResult: {headline_for_verdict(verdict)}")
         else:
-            print(
-                f"\nLocal static/MITM/heuristic summary (run `reviewgate billing trial` or set REVIEWGATE_API_KEY "
-                f"to enable Cloud Verdict API at {DEFAULT_REVIEWGATE_API_URL}):"
-            )
-            for f in report["static_manifest"].get("summary_findings", []):
-                print(f"  - {f}")
-            for f in report["mitm_privacy"].get("findings", []):
-                print(f"  - {f}")
-            for f in report["visual_matrix"].get("heuristics", {}).get("heuristic_findings", []):
-                print(f"  - {f}")
+            _print_local_result(local)
+            print(f"\nResult: {local['headline']}")
+            if not args.local_only:
+                print(
+                    "This covers the local checks. The cloud verdict also reads your screenshots against Apple's guidelines: "
+                    "run `reviewgate billing trial` for 3 free runs."
+                )
 
     verdict = report.get("verdict")
     if verdict:
-        if verdict.get("overall_status") == "REJECTION_RISK":
-            return 2
-        if verdict.get("overall_status") in ("INCOMPLETE_AUDIT", "BUILD_ENTITLEMENT_ERROR"):
-            return 3
-    else:
-        vis_comp = report.get("visual_matrix", {}).get("visual_completeness", {})
-        net_cov = str(report.get("mitm_privacy", {}).get("network_coverage") or "").upper()
-        if vis_comp.get("is_complete") is False or net_cov == "UNKNOWN":
-            return 3
-    return 0
+        return EXIT_CODES.get(str(verdict.get("overall_status")), 3)
+    return local["exit_code"]
 
 
 def _cli_known_secrets() -> list[str]:
@@ -629,6 +685,8 @@ def _cmd_rescue(args: argparse.Namespace) -> int:
             print(f"     {step.get('action')}")
         if report.get("resolution_center_reply_draft"):
             print(f"\n--- Resolution Center Reply Draft ---\n{report['resolution_center_reply_draft']}")
+            if report.get("reply_draft_note"):
+                print(f"\n{report['reply_draft_note']}")
         if report.get("cloud_status") == "payment_required_or_trial_available":
             print(
                 "\nTip: Claim 3 free Cloud Rescue runs with `reviewgate billing trial` or buy credits with "

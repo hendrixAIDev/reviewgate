@@ -120,6 +120,7 @@ KNOWN_UPSTREAM_ERROR_CODES = frozenset(
         "invalid_checkout_url",
         "malformed_upstream_response",
         "upstream_request_failed",
+        "cloud_verdict_failed",
     }
 )
 
@@ -172,6 +173,7 @@ SAFE_ERROR_MESSAGES: Dict[str, str] = {
     "payload_too_large": "Request payload exceeded the maximum allowed size.",
     "reservation_expired": "Run reservation expired before completion; please retry.",
     "upstream_request_failed": "ReviewGate billing request failed.",
+    "cloud_verdict_failed": "The cloud verdict didn't finish. Try again in a few minutes.",
 }
 
 _SECRET_TOKEN_RE = re.compile(
@@ -246,6 +248,7 @@ class BillingApiError(RuntimeError):
         self.error_code = str(error_code or "billing_error")
         self.detail = detail or {}
         self.retry_after = retry_after
+        self.local_report: Optional[Dict[str, Any]] = None
 
 
 def normalize_issuer_origin(url: str) -> str:

@@ -34,6 +34,7 @@ from .macos_notarization import (
     MacOSBundleSecurityError,
     audit_macos_bundle,
 )
+from .local_result import headline_for_verdict, summarize_local_result
 from .privacy_storekit_rules import run_static_bundle_audit
 from .rejection_rescue import (
     VALID_RESCUE_FRAMEWORKS,
@@ -41,7 +42,13 @@ from .rejection_rescue import (
     RejectionRescueValidationError,
     run_rejection_rescue,
 )
-from .simulator_runner import run_bundle_audit
+from .simulator_runner import (
+    UNEXPECTED_ERROR_HINT,
+    AppBundleError,
+    SimulatorRunError,
+    run_bundle_audit,
+    unexpected_error_message,
+)
 
 mcp = FastMCP("reviewgate-mcp")
 
@@ -232,6 +239,11 @@ def live_simulator_audit(
       - If prerequisites are missing, returns structured JSON with `status: "environment_not_ready"`,
         `code`, `message`, `agent_hint`, and `remediation_steps` instead of a raw traceback.
 
+    Reading the result:
+      - `result` is a one-line pass or fail. `local_result` lists blockers, warnings, checks that didn't finish
+        and optional checks that were skipped. Tell the user about skipped checks.
+      - `verdict` is null when no Cloud Verdict ran. The local result still counts.
+
     Zero-copy-paste billing:
       - Automatically redeems any newly paid checkout from ~/.reviewgate/credentials.json before calling Cloud Verdict.
       - Set include_cloud_verdict=False to guarantee 100% local-only execution even if a key is stored.
@@ -275,22 +287,51 @@ def live_simulator_audit(
             ensure_ascii=False,
         )
     except BillingApiError as exc:
+        payload: Dict[str, Any] = {
+            "error": exc.error_code,
+            "status_code": exc.status_code,
+            "message": redact_sensitive_text(
+                safe_error_message(exc.error_code, "Cloud Verdict request failed."),
+                known_secrets,
+            ),
+            "billing_meta": key_meta,
+        }
+        if exc.status_code in (401, 402, 403, 429):
+            payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+        if exc.local_report:
+            payload["local_result"] = _redact_recursive(summarize_local_result(exc.local_report), known_secrets)
+            payload["artifact_dir"] = exc.local_report["artifact_dir"]
+            payload["contact_sheet"] = exc.local_report["visual_matrix"].get("contact_sheet")
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+    except (AppBundleError, SimulatorRunError) as exc:
         return json.dumps(
-            {
-                "error": exc.error_code,
-                "status_code": exc.status_code,
-                "message": redact_sensitive_text(
-                    safe_error_message(exc.error_code, "Cloud Verdict request failed."),
-                    known_secrets,
-                ),
-                "agent_upgrade_hint": AGENT_UPGRADE_HINT,
-                "billing_meta": key_meta,
-            },
+            _redact_recursive(
+                {"status": "error", "error": exc.code, "message": exc.message, "agent_hint": exc.hint},
+                known_secrets,
+            ),
             indent=2,
             ensure_ascii=False,
         )
 
+    except Exception as exc:
+        return json.dumps(
+            _redact_recursive(
+                {
+                    "status": "error",
+                    "error": "scan_failed",
+                    "message": unexpected_error_message(exc),
+                    "agent_hint": UNEXPECTED_ERROR_HINT,
+                },
+                known_secrets,
+            ),
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    local = summarize_local_result(res)
+
     out = {
+        "result": headline_for_verdict(res["verdict"]) if res.get("verdict") else local["headline"],
         "app_name": res["app_name"],
         "bundle_id": res["bundle_id"],
         "elapsed_sec": res["elapsed_sec"],
@@ -300,6 +341,7 @@ def live_simulator_audit(
         "undeclared_tracker_hosts": res["mitm_privacy"].get("undeclared_tracker_hosts", []),
         "observed_content_domains": res["mitm_privacy"].get("observed_content_domains", []),
         "static_summary_findings": res["static_manifest"].get("summary_findings", []),
+        "local_result": _redact_recursive(local, known_secrets),
         "verdict": _sanitize_verdict_for_mcp(res.get("verdict"), known_secrets),
     }
     if key_meta.get("auto_redeemed"):
@@ -612,7 +654,8 @@ def rescue_rejection(
       - Exact matched guidelines & 2026 precedent archetypes
       - Strategy call (`CODE_CHANGE_REQUIRED` vs `APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION` vs `HYBRID_CODE_AND_REPLY`)
       - Concrete framework-specific `agent_fix_plan` file/code tasks & verification checklist
-      - Ready-to-edit App Review Resolution Center reply draft
+      - App Review Resolution Center reply draft with [blanks]. Fill them only with changes the user has really made
+        and tested, delete lines that aren't true, and show the user the reply before it goes to Apple.
 
     Optionally pass `bundle_path` on macOS to attach hard read-only binary/signing/manifest evidence.
     When `submit_to_cloud=True` and no API key is configured yet, returns the instant local deterministic

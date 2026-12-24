@@ -116,22 +116,89 @@ def detect_host_upstream_proxy() -> Optional[str]:
     return None
 
 
+class AppBundleError(ValueError):
+    """The path given isn't a simulator `.app` that can be scanned."""
+
+    def __init__(self, code: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+class SimulatorRunError(RuntimeError):
+    """The simulator couldn't start or install the app."""
+
+    def __init__(self, code: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+def unexpected_error_message(exc: BaseException) -> str:
+    return f"The scan stopped because of an unexpected error ({type(exc).__name__}): {_last_line(exc)}"
+
+
+UNEXPECTED_ERROR_HINT = "Run `reviewgate doctor`, then scan again. If it keeps happening, open an issue on GitHub with this message."
+
+
+def _recent_simulator_builds(limit: int = 3) -> List[str]:
+    """Newest simulator builds in Xcode's default DerivedData folder."""
+    root = Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData"
+    try:
+        builds = [
+            (p.stat().st_mtime, str(p))
+            for p in root.glob("*/Build/Products/*-iphonesimulator/*.app")
+            if p.is_dir() and not p.name.endswith("-Runner.app")
+        ]
+    except OSError:
+        return []
+    return [path for _mtime, path in sorted(builds, reverse=True)[:limit]]
+
+
+def _find_build_hint() -> str:
+    builds = _recent_simulator_builds()
+    if builds:
+        return "Recent simulator builds on this Mac:\n" + "\n".join(f'  "{b}"' for b in builds)
+    return (
+        "Build the app for a simulator in Xcode first. The .app is then under "
+        "~/Library/Developer/Xcode/DerivedData/<YourApp>/Build/Products/Debug-iphonesimulator/."
+    )
+
+
+def _last_line(text: Any, limit: int = 240) -> str:
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    return lines[-1][:limit] if lines else "no details given"
+
+
 def validate_app_bundle(app_bundle: Path) -> Tuple[str, str, str]:
     """Ensure the input is a valid pre-built `.app` bundle (never raw git source)."""
-    if not app_bundle.exists() or not app_bundle.is_dir():
-        raise ValueError(f"App bundle not found: {app_bundle}")
-    if app_bundle.suffix != ".app":
-        raise ValueError(f"ReviewGate strictly consumes pre-built `.app` bundles (got: {app_bundle})")
+    if not app_bundle.exists():
+        raise AppBundleError("app_not_found", f"There's no app at {app_bundle}.", _find_build_hint())
+    if app_bundle.suffix != ".app" or not app_bundle.is_dir():
+        raise AppBundleError(
+            "not_an_app",
+            f"ReviewGate scans pre-built `.app` bundles, and {app_bundle} isn't one.",
+            _find_build_hint(),
+        )
     plist_path = app_bundle / "Info.plist"
     if not plist_path.exists():
-        raise ValueError(f"Invalid .app bundle (missing Info.plist): {app_bundle}")
-    with open(plist_path, "rb") as f:
-        data = plistlib.load(f)
+        raise AppBundleError(
+            "missing_info_plist",
+            f"{app_bundle} has no Info.plist, so it isn't an iOS simulator build.",
+            "For a Mac app, run `reviewgate check-mac` instead." if (app_bundle / "Contents").is_dir() else _find_build_hint(),
+        )
+    try:
+        with open(plist_path, "rb") as f:
+            data = plistlib.load(f)
+    except Exception:
+        raise AppBundleError("unreadable_info_plist", f"The Info.plist in {app_bundle} can't be read. Build the app again.")
     bundle_id = str(data.get("CFBundleIdentifier") or "")
     exe_name = str(data.get("CFBundleExecutable") or app_bundle.stem)
     app_display_name = str(data.get("CFBundleDisplayName") or data.get("CFBundleName") or app_bundle.stem)
     if not bundle_id:
-        raise ValueError(f"Missing CFBundleIdentifier in {plist_path}")
+        raise AppBundleError("missing_bundle_id", f"The Info.plist in {app_bundle} has no bundle identifier. Set one in Xcode and build again.")
     return bundle_id, exe_name, app_display_name
 
 
@@ -146,7 +213,11 @@ def select_simulator_devices(create_missing_devices: bool = False) -> Dict[str, 
 def ensure_booted(udid: str, wait_sec: int = 90) -> None:
     r = run_cmd(["xcrun", "simctl", "boot", udid])
     if r.returncode not in (0, 149) and "Unable to boot device in current state: Booted" not in r.stderr:
-        raise RuntimeError(f"Failed to boot simulator {udid}: {r.stderr}")
+        raise SimulatorRunError(
+            "simulator_boot_failed",
+            f"The simulator didn't start: {_last_line(r.stderr)}",
+            "Close the Simulator app, run `reviewgate doctor`, then scan again.",
+        )
     run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=wait_sec)
     if MITM_CA_PEM.exists():
         run_cmd(["xcrun", "simctl", "keychain", udid, "add-root-cert", str(MITM_CA_PEM)], timeout=30)
@@ -240,8 +311,8 @@ def run_mitm_privacy_probe(
     if not mitmdump:
         return {
             "duration_sec": duration_sec,
-            "network_coverage": "UNKNOWN",
-            "coverage_reason": "mitmdump not installed; live pre-ATT outbound network traffic was not observed",
+            "network_coverage": "SKIPPED",
+            "coverage_reason": "mitmproxy isn't installed (optional), so network traffic before tracking consent wasn't checked",
             "hook_loaded": False,
             "crashed_during_mitm": None,
             "survived_5s": None,
@@ -251,7 +322,7 @@ def run_mitm_privacy_probe(
             "undeclared_tracker_hosts": [],
             "dual_use_analytics_hosts": [],
             "plaintext_http_count": 0,
-            "findings": ["INCOMPLETE_AUDIT: mitmdump not installed; pre-ATT network coverage is UNKNOWN"],
+            "findings": [],
             "elapsed_sec": round(time.time() - t0, 2),
         }
 
@@ -670,6 +741,16 @@ def submit_to_verdict_api(
         return resp.json()
 
 
+def _cloud_error_from(exc: Exception) -> BillingApiError:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code, status = "cloud_verdict_failed", exc.response.status_code
+    elif isinstance(exc, httpx.HTTPError):
+        code, status = "network_error", 0
+    else:
+        code, status = "malformed_upstream_response", 0
+    return BillingApiError(safe_error_message(code), status_code=status, error_code=code)
+
+
 def run_bundle_audit(
     app_bundle: Path,
     app_name: Optional[str] = None,
@@ -709,7 +790,12 @@ def run_bundle_audit(
         run_cmd(["xcrun", "simctl", "uninstall", small_udid, bundle_id], timeout=30)
         ins = run_cmd(["xcrun", "simctl", "install", small_udid, str(app_bundle)], timeout=60)
         if ins.returncode != 0:
-            raise RuntimeError(f"Failed to install {app_bundle}: {ins.stderr}")
+            raise SimulatorRunError(
+                "app_install_failed",
+                f"The simulator couldn't install {app_bundle.name}: {_last_line(ins.stderr)}",
+                "Check that this is a simulator build (its folder name ends in -iphonesimulator) and that its "
+                "minimum iOS version isn't newer than your simulator.",
+            )
 
         probe_start_ts = time.time()
         mitm_report = run_mitm_privacy_probe(
@@ -761,13 +847,19 @@ def run_bundle_audit(
     report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if api_url:
-        full_report["verdict"] = submit_to_verdict_api(
-            api_url=api_url,
-            report=full_report,
-            api_key=api_key,
-            fallback_api_key=fallback_api_key,
-            provider_override=provider_override,
-        )
+        try:
+            full_report["verdict"] = submit_to_verdict_api(
+                api_url=api_url,
+                report=full_report,
+                api_key=api_key,
+                fallback_api_key=fallback_api_key,
+                provider_override=provider_override,
+            )
+        except (BillingApiError, httpx.HTTPError, ValueError) as exc:
+            # The local scan already finished, so hand its report over with the cloud error.
+            err = exc if isinstance(exc, BillingApiError) else _cloud_error_from(exc)
+            err.local_report = full_report
+            raise err from None
         full_report["elapsed_sec"] = round(time.time() - total_t0, 2)
         report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 

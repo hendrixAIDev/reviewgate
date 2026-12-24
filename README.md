@@ -90,7 +90,9 @@ reviewgate billing status
 
 *(You can still export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
 
-Exit codes:
+Every scan ends with one line: `PASS`, `PASS WITH WARNINGS`, `INCOMPLETE` or `FAIL`. Without mitmproxy, the network check is listed as skipped and doesn't change the result.
+
+Exit codes (with or without a cloud verdict):
 - `0` — `PASS` or `QUALITY_WARNING` (no hard blockers)
 - `2` — `REJECTION_RISK` (hard App Store rejection blocker found)
 - `3` — `INCOMPLETE_AUDIT` or `BUILD_ENTITLEMENT_ERROR`
@@ -102,7 +104,13 @@ Exit codes:
 
 ### Local Only (MIT Open-Source — No API Key Required)
 
-Add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
+In Claude Code, run this once:
+
+```bash
+claude mcp add --scope user reviewgate -- uvx --from reviewgate-ios-mcp reviewgate mcp
+```
+
+For other clients, add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
 
 ```json
 {

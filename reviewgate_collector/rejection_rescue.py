@@ -494,6 +494,64 @@ _PRECEDENT_CATALOG: Tuple[Dict[str, Any], ...] = (
 )
 
 
+REPLY_DRAFT_NOTE = (
+    "Replace every [blank] with what you really changed, and delete any line that isn't true, before you send this to Apple."
+)
+_REPLY_LINES: Dict[str, str] = {
+    "ITMS-91053": "We added the missing API declarations to PrivacyInfo.xcprivacy in [app and extension targets], covering [API categories and reason codes].",
+    "ITMS-91061": "We updated [SDK name] to [version], which includes its own privacy manifest.",
+    "ITMS-91065": "We updated PrivacyInfo.xcprivacy with approved reason codes for [API categories].",
+    "ITMS-90683": "We added a purpose string for [permission] that explains [why the app uses it].",
+    "ITMS-90717": "We replaced the app icon with [an opaque 1024 x 1024 image that has no transparency].",
+    "ITMS-90809": "We removed UIWebView from [our code or the SDK's name] and use WKWebView instead.",
+    "5.1.1(v)": "People can now delete their account in the app at [screen path, such as Settings > Account > Delete Account]. Doing so deletes [the data removed].",
+    "5.1.2": "The app now asks for tracking permission [when it asks], and [SDK names] send nothing until the person agrees.",
+    "5.1.1": "People can now use [features that need no account] without signing in. Our privacy policy is at [URL].",
+    "4.8": "We added Sign in with Apple next to [the other login options] on [screen].",
+    "4.3": "What sets this app apart is [its original features]. This build adds [new or changed features].",
+    "4.2.6": "This app is published by [content owner], who owns its content. We replaced [template screens] with [custom features].",
+    "4.2.2": "We replaced [web views or static screens] with [native features].",
+    "4.2": "This build adds [native features], which let people [what they can do now]. To see them, [steps].",
+    "4.0": "We fixed the layout of [screen] on [device, appearance and text size].",
+    "3.1.2": "The paywall on [screen] now shows [price and billing period] and links to [Restore Purchases, Terms of Use and Privacy Policy].",
+    "3.1.1": "[Digital items] are now sold through In-App Purchase, and we removed [external purchase links or buttons].",
+    "2.5.2": "We removed [the code download or loading feature], so the app no longer runs code it downloads.",
+    "2.3": "We updated [screenshots or description fields] to match this build and removed [claims about missing features].",
+    "2.1": "We fixed [the crash or problem Apple described], which was caused by [cause]. We tested the fix on [device and OS version from Apple's notice].",
+    "NOTARY-HARDENED-RUNTIME": "We turned on the Hardened Runtime for [the app and its helpers].",
+    "NOTARY-TIMESTAMP": "We signed [the affected binaries] again with a secure timestamp.",
+    "NOTARY-GET-TASK-ALLOW": "We removed the get-task-allow debug entitlement from [targets].",
+    "NOTARY-DEVELOPER-ID": "We signed [the app and its helpers] with our Developer ID Application certificate.",
+    "NOTARY-SIGNATURE": "We signed [the nested binaries], then the app itself.",
+    "GENERAL-REVIEW": "We fixed [the problem Apple described] by [what you changed]. To check it, [steps].",
+}
+_DEMO_ACCOUNT_REPLY_LINE = (
+    "A demo account is in App Store Connect under App Review Information: [user name]. It needs no two-factor code and has [sample data] ready. To reach [the feature Apple asked about], [steps]."
+)
+
+
+def _build_reply_draft(matched: List[Dict[str, Any]]) -> str:
+    """Draft a reply that claims nothing: every fact is a [blank] for the developer to fill in."""
+
+    def is_demo(m: Dict[str, Any]) -> bool:
+        return m["strategy"] == "APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION"
+
+    codes = ", ".join(m["code"] for m in matched if m["code"] != "GENERAL-REVIEW") or "our app"
+    lines = "\n".join(
+        f"- {m['code']}: {_DEMO_ACCOUNT_REPLY_LINE if is_demo(m) else _REPLY_LINES.get(m['code'], _REPLY_LINES['GENERAL-REVIEW'])}"
+        for m in matched
+    ).replace("- GENERAL-REVIEW: ", "- ")
+    intro = (
+        "Here is what you need to finish the review:"
+        if all(is_demo(m) for m in matched)
+        else "Build [new build number] includes these changes:"
+    )
+    return (
+        f"Hello App Review Team,\n\nThank you for your feedback on {codes}. {intro}\n\n{lines}\n\n"
+        "Please tell us if you need anything else.\n\nBest regards,\n[Your name]"
+    )
+
+
 def classify_rejection_text(
     rejection_text: str,
     *,
@@ -645,36 +703,7 @@ def classify_rejection_text(
         f"{top_strategy}. " + " ".join(root_cause_parts)
     )
 
-    if top_strategy == "APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION":
-        reply_draft = (
-            "Hello App Review Team,\n\n"
-            f"Thank you for reviewing our submission regarding {codes_str}. "
-            "No binary change is required for this item — we have verified a dedicated, non-2FA demo account "
-            "in App Store Connect -> App Review Information with pre-populated sample data so you can immediately "
-            "test every feature.\n\n"
-            "Please let us know if you need any additional testing steps.\n\n"
-            "Best regards,\nThe Development Team"
-        )
-    elif top_strategy == "HYBRID_CODE_AND_REPLY":
-        bullet_fixes = "\n".join(f"- {m['code']}: {m['action']}" for m in matched)
-        reply_draft = (
-            "Hello App Review Team,\n\n"
-            f"Thank you for your detailed feedback on {codes_str}. We have uploaded an updated build addressing "
-            "each item and clarified the native workflows below:\n\n"
-            f"{bullet_fixes}\n\n"
-            "We verified the updated build across clean simulator/device installs and updated our Review Notes "
-            "with exact test steps. Thank you for re-reviewing our submission.\n\n"
-            "Best regards,\nThe Development Team"
-        )
-    else:
-        bullet_fixes = "\n".join(f"- {m['code']}: {m['action']}" for m in matched)
-        reply_draft = (
-            "Hello App Review Team,\n\n"
-            f"Thank you for flagging {codes_str}. We have resolved the issue(s) in a new build:\n\n"
-            f"{bullet_fixes}\n\n"
-            "We have re-verified the updated binary locally prior to resubmission. Thank you for your time.\n\n"
-            "Best regards,\nThe Development Team"
-        )
+    reply_draft = _build_reply_draft(matched)
 
     public_guidelines = [
         {
@@ -982,6 +1011,7 @@ def run_rejection_rescue(
         "platform": platform,
         "framework": framework,
         **local_preview,
+        "reply_draft_note": REPLY_DRAFT_NOTE,
     }
     if bundle_evidence is not None:
         result["bundle_evidence"] = bundle_evidence
