@@ -15,11 +15,13 @@ import base64
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -42,6 +44,7 @@ from .environment_doctor import (
     require_trusted_apple_tool,
     select_simulator_devices as _doctor_select_simulator_devices,
 )
+from .local_result import summarize_local_result, validate_verdict_payload
 from .navigator import explore_additional_screens
 from .privacy_storekit_rules import evaluate_live_network_privacy, run_static_bundle_audit
 from .proxy_hook.builder import detect_developer_dir, ensure_proxy_hook_dylib
@@ -116,22 +119,89 @@ def detect_host_upstream_proxy() -> Optional[str]:
     return None
 
 
+class AppBundleError(ValueError):
+    """The path given isn't a simulator `.app` that can be scanned."""
+
+    def __init__(self, code: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+class SimulatorRunError(RuntimeError):
+    """The simulator couldn't start or install the app."""
+
+    def __init__(self, code: str, message: str, hint: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+
+
+def unexpected_error_message(exc: BaseException) -> str:
+    return f"The scan stopped because of an unexpected error ({type(exc).__name__}): {_last_line(exc)}"
+
+
+UNEXPECTED_ERROR_HINT = "Run `reviewgate doctor`, then scan again. If it keeps happening, open an issue on GitHub with this message."
+
+
+def _recent_simulator_builds(limit: int = 3) -> List[str]:
+    """Newest simulator builds in Xcode's default DerivedData folder."""
+    root = Path.home() / "Library" / "Developer" / "Xcode" / "DerivedData"
+    try:
+        builds = [
+            (p.stat().st_mtime, str(p))
+            for p in root.glob("*/Build/Products/*-iphonesimulator/*.app")
+            if p.is_dir() and not p.name.endswith("-Runner.app")
+        ]
+    except OSError:
+        return []
+    return [path for _mtime, path in sorted(builds, reverse=True)[:limit]]
+
+
+def _find_build_hint() -> str:
+    builds = _recent_simulator_builds()
+    if builds:
+        return "Recent simulator builds on this Mac:\n" + "\n".join(f'  "{b}"' for b in builds)
+    return (
+        "Build the app for a simulator in Xcode first. The .app is then under "
+        "~/Library/Developer/Xcode/DerivedData/<YourApp>/Build/Products/Debug-iphonesimulator/."
+    )
+
+
+def _last_line(text: Any, limit: int = 240) -> str:
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    return lines[-1][:limit] if lines else "no details given"
+
+
 def validate_app_bundle(app_bundle: Path) -> Tuple[str, str, str]:
     """Ensure the input is a valid pre-built `.app` bundle (never raw git source)."""
-    if not app_bundle.exists() or not app_bundle.is_dir():
-        raise ValueError(f"App bundle not found: {app_bundle}")
-    if app_bundle.suffix != ".app":
-        raise ValueError(f"ReviewGate strictly consumes pre-built `.app` bundles (got: {app_bundle})")
+    if not app_bundle.exists():
+        raise AppBundleError("app_not_found", f"There's no app at {app_bundle}.", _find_build_hint())
+    if app_bundle.suffix != ".app" or not app_bundle.is_dir():
+        raise AppBundleError(
+            "not_an_app",
+            f"ReviewGate scans pre-built `.app` bundles, and {app_bundle} isn't one.",
+            _find_build_hint(),
+        )
     plist_path = app_bundle / "Info.plist"
     if not plist_path.exists():
-        raise ValueError(f"Invalid .app bundle (missing Info.plist): {app_bundle}")
-    with open(plist_path, "rb") as f:
-        data = plistlib.load(f)
+        raise AppBundleError(
+            "missing_info_plist",
+            f"{app_bundle} has no Info.plist, so it isn't an iOS simulator build.",
+            "For a Mac app, run `reviewgate check-mac` instead." if (app_bundle / "Contents").is_dir() else _find_build_hint(),
+        )
+    try:
+        with open(plist_path, "rb") as f:
+            data = plistlib.load(f)
+    except Exception:
+        raise AppBundleError("unreadable_info_plist", f"The Info.plist in {app_bundle} can't be read. Build the app again.")
     bundle_id = str(data.get("CFBundleIdentifier") or "")
     exe_name = str(data.get("CFBundleExecutable") or app_bundle.stem)
     app_display_name = str(data.get("CFBundleDisplayName") or data.get("CFBundleName") or app_bundle.stem)
     if not bundle_id:
-        raise ValueError(f"Missing CFBundleIdentifier in {plist_path}")
+        raise AppBundleError("missing_bundle_id", f"The Info.plist in {app_bundle} has no bundle identifier. Set one in Xcode and build again.")
     return bundle_id, exe_name, app_display_name
 
 
@@ -146,7 +216,11 @@ def select_simulator_devices(create_missing_devices: bool = False) -> Dict[str, 
 def ensure_booted(udid: str, wait_sec: int = 90) -> None:
     r = run_cmd(["xcrun", "simctl", "boot", udid])
     if r.returncode not in (0, 149) and "Unable to boot device in current state: Booted" not in r.stderr:
-        raise RuntimeError(f"Failed to boot simulator {udid}: {r.stderr}")
+        raise SimulatorRunError(
+            "simulator_boot_failed",
+            f"The simulator didn't start: {_last_line(r.stderr)}",
+            "Close the Simulator app, run `reviewgate doctor`, then scan again.",
+        )
     run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=wait_sec)
     if MITM_CA_PEM.exists():
         run_cmd(["xcrun", "simctl", "keychain", udid, "add-root-cert", str(MITM_CA_PEM)], timeout=30)
@@ -226,6 +300,55 @@ def collect_sim_error_logs(udid: str, exe_name: str) -> Dict[str, Any]:
     }
 
 
+def _parse_launched_pid(stdout: str) -> Optional[int]:
+    """Parse PID from `xcrun simctl launch` output (e.g. `com.example.app: 12345`)."""
+    m = re.search(r":\s*(\d+)\s*$", (stdout or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def _verify_hook_log_ndjson(
+    stdout: str,
+    *,
+    expected_prefix: str,
+    launched_pid: Optional[int] = None,
+) -> bool:
+    """Verify a genuine structured `log show --style ndjson` entry from the hooked app process.
+
+    Rejects compact/text lines and `/usr/bin/log`'s own diagnostic argument echoes (e.g.
+    `log run noninteractively ... '--predicate' 'eventMessage CONTAINS ...'`).
+    """
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        ev_type = entry.get("eventType")
+        if ev_type is not None and ev_type != "logEvent":
+            continue
+        proc_path = str(entry.get("processImagePath") or "")
+        if proc_path == "/usr/bin/log" or proc_path.endswith("/log"):
+            continue
+        msg = entry.get("eventMessage")
+        if not isinstance(msg, str) or not msg.startswith(expected_prefix):
+            continue
+        if "--predicate" in msg or "log run noninteractively" in msg:
+            continue
+        if launched_pid is not None:
+            pid_val = entry.get("processID")
+            if pid_val is not None:
+                if pid_val != launched_pid:
+                    continue
+            elif f"pid={launched_pid}" not in msg:
+                continue
+        return True
+    return False
+
+
 def run_mitm_privacy_probe(
     udid: str,
     bundle_id: str,
@@ -240,8 +363,8 @@ def run_mitm_privacy_probe(
     if not mitmdump:
         return {
             "duration_sec": duration_sec,
-            "network_coverage": "UNKNOWN",
-            "coverage_reason": "mitmdump not installed; live pre-ATT outbound network traffic was not observed",
+            "network_coverage": "SKIPPED",
+            "coverage_reason": "mitmproxy isn't installed (optional), so network traffic before tracking consent wasn't checked",
             "hook_loaded": False,
             "crashed_during_mitm": None,
             "survived_5s": None,
@@ -251,14 +374,22 @@ def run_mitm_privacy_probe(
             "undeclared_tracker_hosts": [],
             "dual_use_analytics_hosts": [],
             "plaintext_http_count": 0,
-            "findings": ["INCOMPLETE_AUDIT: mitmdump not installed; pre-ATT network coverage is UNKNOWN"],
+            "findings": [],
             "elapsed_sec": round(time.time() - t0, 2),
         }
 
     proxy_dylib = ensure_proxy_hook_dylib()
     port = find_free_port()
+    run_id = uuid.uuid4().hex
     mitm_jsonl = artifact_dir / "mitm_flows.jsonl"
+    mitm_ready_file = artifact_dir / "mitm_ready.json"
     mitm_log = artifact_dir / "mitmdump.log"
+    for stale_path in (mitm_ready_file, mitm_jsonl):
+        if stale_path.exists():
+            try:
+                stale_path.unlink()
+            except OSError:
+                pass
     upstream = detect_host_upstream_proxy()
 
     run_cmd(["xcrun", "simctl", "privacy", udid, "reset", "all", bundle_id], timeout=20)
@@ -276,6 +407,8 @@ def run_mitm_privacy_probe(
 
     mitm_env = build_minimal_apple_env()
     mitm_env["REVIEWGATE_MITM_OUT"] = str(mitm_jsonl)
+    mitm_env["REVIEWGATE_MITM_READY"] = str(mitm_ready_file)
+    mitm_env["REVIEWGATE_MITM_RUN_ID"] = run_id
 
     with open(mitm_log, "w", encoding="utf-8") as logf:
         mitm_proc = subprocess.Popen(mitm_cmd, env=mitm_env, stdout=logf, stderr=subprocess.STDOUT)
@@ -283,15 +416,22 @@ def run_mitm_privacy_probe(
     hook_loaded = False
     survived_5s = False
     crashed_during_mitm = False
+    mitm_startup_rc: Optional[int] = None
+    mitm_pre_term_rc: Optional[int] = None
+    launched_pid: Optional[int] = None
+    expected_hook_prefix = f"[ReviewGateHook] Active -> 127.0.0.1:{port} run={run_id}"
     try:
         time.sleep(2.0)
+        mitm_startup_rc = mitm_proc.poll()
         launch_env = xcode_env()
         launch_env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"] = str(proxy_dylib)
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_HOST"] = "127.0.0.1"
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_PORT"] = str(port)
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_ENABLED"] = "1"
+        launch_env["SIMCTL_CHILD_REVIEWGATE_RUN_ID"] = run_id
 
-        run_cmd(["xcrun", "simctl", "launch", udid, bundle_id], env=launch_env, timeout=30)
+        launch_res = run_cmd(["xcrun", "simctl", "launch", udid, bundle_id], env=launch_env, timeout=30)
+        launched_pid = _parse_launched_pid(launch_res.stdout)
         first_wait = min(5, duration_sec)
         time.sleep(first_wait)
         survived_5s = check_process_running(udid, exe_name, bundle_id)
@@ -302,12 +442,17 @@ def run_mitm_privacy_probe(
         crashed_during_mitm = not alive_end
 
         log_chk = run_cmd(
-            ["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "2m", "--style", "compact",
-             "--predicate", 'eventMessage CONTAINS "[ReviewGateHook]"'],
+            ["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "2m", "--style", "ndjson",
+             "--predicate", f'eventMessage BEGINSWITH "{expected_hook_prefix}"'],
             timeout=20,
         )
-        hook_loaded = "[ReviewGateHook]" in log_chk.stdout
+        hook_loaded = _verify_hook_log_ndjson(
+            log_chk.stdout or "",
+            expected_prefix=expected_hook_prefix,
+            launched_pid=launched_pid,
+        )
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=15)
+        mitm_pre_term_rc = mitm_proc.poll()
     finally:
         mitm_proc.terminate()
         try:
@@ -315,8 +460,21 @@ def run_mitm_privacy_probe(
         except subprocess.TimeoutExpired:
             mitm_proc.kill()
 
+    addon_ready = False
+    if mitm_ready_file.exists():
+        try:
+            ready_data = json.loads(mitm_ready_file.read_text(encoding="utf-8"))
+            addon_ready = (
+                isinstance(ready_data, dict)
+                and ready_data.get("ready") is True
+                and ready_data.get("run_id") == run_id
+            )
+        except Exception:
+            addon_ready = False
+
+    flow_file_exists = mitm_jsonl.exists()
     flows = []
-    if mitm_jsonl.exists():
+    if flow_file_exists:
         for line in mitm_jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
             if not line:
@@ -382,10 +540,33 @@ def run_mitm_privacy_probe(
     if plaintext_http_urls:
         findings.append(f"QUALITY_WARNING (ATS): {len(plaintext_http_urls)} plaintext HTTP request(s) observed")
 
+    coverage_reason: Optional[str] = None
+    if mitm_startup_rc is not None:
+        network_coverage = "UNKNOWN"
+        coverage_reason = f"mitmdump exited during startup (code {mitm_startup_rc})"
+    elif mitm_pre_term_rc is not None:
+        network_coverage = "UNKNOWN"
+        coverage_reason = f"mitmdump exited before capture finished (code {mitm_pre_term_rc})"
+    elif not addon_ready:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "mitmproxy addon did not confirm listener readiness for this run"
+    elif len(flows) > 0:
+        network_coverage = "CAPTURED"
+    elif hook_loaded:
+        network_coverage = "CAPTURED"
+    else:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "proxy hook did not confirm active interception for this launch"
+
+    if network_coverage == "UNKNOWN" and coverage_reason:
+        findings.append(f"INCOMPLETE_AUDIT (5.1.2): Pre-ATT network capture failed ({coverage_reason})")
+
     har_summary = {
         "duration_sec": duration_sec,
-        "network_coverage": "CAPTURED",
+        "network_coverage": network_coverage,
+        "coverage_reason": coverage_reason,
         "upstream_proxy": upstream,
+        "addon_ready": addon_ready,
         "hook_loaded": hook_loaded,
         "survived_5s": survived_5s,
         "crashed_during_mitm": crashed_during_mitm,
@@ -658,16 +839,46 @@ def submit_to_verdict_api(
                 "sandbox_key_not_allowed_for_live_vlm",
                 "rate_limit_exceeded",
             ) else f"http_{resp.status_code}"
-            msg = f"{safe_error_message(err_code, f'Verdict API rejected request (HTTP {resp.status_code}).')} {AGENT_UPGRADE_HINT}"
+            base_msg = safe_error_message(err_code, f"Verdict API rejected request (HTTP {resp.status_code}).")
+            is_quota = resp.status_code == 402 or err_code == "quota_exceeded"
+            msg = f"{base_msg} {AGENT_UPGRADE_HINT}" if is_quota else base_msg
+            detail_payload: Dict[str, Any] = {"error": err_code}
+            if is_quota:
+                detail_payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
             raise BillingApiError(
                 redact_sensitive_text(msg, extra_secrets=(api_key, fallback_api_key)),
                 status_code=resp.status_code,
                 error_code=err_code,
-                detail={"error": err_code, "agent_upgrade_hint": AGENT_UPGRADE_HINT},
+                detail=detail_payload,
             )
 
         resp.raise_for_status()
-        return resp.json()
+        try:
+            raw_verdict = resp.json()
+        except Exception as exc:
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=resp.status_code,
+                error_code="malformed_upstream_response",
+            ) from exc
+        try:
+            return validate_verdict_payload(raw_verdict, require_provider=True)
+        except ValueError as exc:
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=resp.status_code,
+                error_code="malformed_upstream_response",
+            ) from exc
+
+
+def _cloud_error_from(exc: Exception) -> BillingApiError:
+    if isinstance(exc, httpx.HTTPStatusError):
+        code, status = "cloud_verdict_failed", exc.response.status_code
+    elif isinstance(exc, httpx.HTTPError):
+        code, status = "network_error", 0
+    else:
+        code, status = "malformed_upstream_response", 0
+    return BillingApiError(safe_error_message(code), status_code=status, error_code=code)
 
 
 def run_bundle_audit(
@@ -709,7 +920,12 @@ def run_bundle_audit(
         run_cmd(["xcrun", "simctl", "uninstall", small_udid, bundle_id], timeout=30)
         ins = run_cmd(["xcrun", "simctl", "install", small_udid, str(app_bundle)], timeout=60)
         if ins.returncode != 0:
-            raise RuntimeError(f"Failed to install {app_bundle}: {ins.stderr}")
+            raise SimulatorRunError(
+                "app_install_failed",
+                f"The simulator couldn't install {app_bundle.name}: {_last_line(ins.stderr)}",
+                "Check that this is a simulator build (its folder name ends in -iphonesimulator) and that its "
+                "minimum iOS version isn't newer than your simulator.",
+            )
 
         probe_start_ts = time.time()
         mitm_report = run_mitm_privacy_probe(
@@ -757,17 +973,25 @@ def run_bundle_audit(
         "elapsed_sec": round(time.time() - total_t0, 2),
     }
 
+    full_report["local_result"] = summarize_local_result(full_report)
+
     report_path = artifact_dir / "report.json"
     report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if api_url:
-        full_report["verdict"] = submit_to_verdict_api(
-            api_url=api_url,
-            report=full_report,
-            api_key=api_key,
-            fallback_api_key=fallback_api_key,
-            provider_override=provider_override,
-        )
+        try:
+            full_report["verdict"] = submit_to_verdict_api(
+                api_url=api_url,
+                report=full_report,
+                api_key=api_key,
+                fallback_api_key=fallback_api_key,
+                provider_override=provider_override,
+            )
+        except (BillingApiError, httpx.HTTPError, ValueError) as exc:
+            # The local scan already finished, so hand its report over with the cloud error.
+            err = exc if isinstance(exc, BillingApiError) else _cloud_error_from(exc)
+            err.local_report = full_report
+            raise err from None
         full_report["elapsed_sec"] = round(time.time() - total_t0, 2)
         report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 

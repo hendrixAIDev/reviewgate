@@ -241,7 +241,13 @@ static void rg_proxy_hook_init(void) {
             swizzle_class_method(sessCls, @selector(sessionWithConfiguration:), @selector(rg_sessionWithConfiguration:));
             swizzle_class_method(sessCls, @selector(sessionWithConfiguration:delegate:delegateQueue:), @selector(rg_sessionWithConfiguration:delegate:delegateQueue:));
 
-            NSLog(@"[ReviewGateHook] Active -> %@:%ld", rg_proxy_host(), (long)rg_proxy_port());
+            const char *run_id = getenv("REVIEWGATE_RUN_ID");
+            int pid = [[NSProcessInfo processInfo] processIdentifier];
+            if (run_id && run_id[0] != '\0') {
+                NSLog(@"[ReviewGateHook] Active -> %@:%ld run=%s pid=%d", rg_proxy_host(), (long)rg_proxy_port(), run_id, pid);
+            } else {
+                NSLog(@"[ReviewGateHook] Active -> %@:%ld pid=%d", rg_proxy_host(), (long)rg_proxy_port(), pid);
+            }
         }
     }
 

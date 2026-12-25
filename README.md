@@ -1,4 +1,4 @@
-# ReviewGate (v0.3.0)
+# ReviewGate (v0.3.1)
 
 **Unified Apple Release & Rejection Gate (iOS + macOS) CLI + MCP Server for Coding Agents.**
 
@@ -90,11 +90,22 @@ reviewgate billing status
 
 *(You can still export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
 
-Exit codes:
-- `0` — `PASS` or `QUALITY_WARNING` (no hard blockers)
-- `2` — `REJECTION_RISK` (hard App Store rejection blocker found)
-- `3` — `INCOMPLETE_AUDIT` or `BUILD_ENTITLEMENT_ERROR`
-- `4` — Cloud Verdict authentication or quota error (`401`/`402`/`403`)
+Every iOS `reviewgate check` scan ends with one line: `PASS`, `PASS WITH WARNINGS`, `INCOMPLETE` or `FAIL`. Without `mitmproxy`, the pre-ATT network check is reported as a skipped optional warning (`PASS WITH WARNINGS`, exit `0`) rather than `INCOMPLETE`.
+
+Exit codes for `reviewgate check` (with or without a cloud verdict):
+- `0` — `PASS` or `QUALITY_WARNING` (no hard blockers; includes optional skipped `mitmproxy` warning)
+- `1` — Invalid `.app` bundle path or unexpected local scan failure
+- `2` — `REJECTION_RISK` (hard App Store rejection blocker found locally or in Cloud Verdict)
+- `3` — `INCOMPLETE_AUDIT`, `BUILD_ENTITLEMENT_ERROR`, environment/Xcode setup error, simulator error, or timeout
+- `4` — Configuration, local vault permission, billing, auth (`401`/`402`/`403`/`429`), or cloud verdict error (including malformed upstream response; local findings are still displayed)
+
+Exit codes for `reviewgate check-mac`:
+- `0` — `PASS` or `WARNING` | `1` — Unsafe bundle or unexpected failure | `2` — `BLOCKER` | `3` — Environment setup failure | `4` — Configuration, billing, or cloud error (local findings still displayed)
+
+> **CI migration note (v0.3.0 -> v0.3.1):**
+> - Free local iOS scans with a hard blocker now exit `2` (previously `0`), matching the table above.
+> - Missing `mitmproxy` now exits `0` with `PASS WITH WARNINGS` instead of `3` (`INCOMPLETE_AUDIT`). To require pre-ATT network capture in CI, install `mitmproxy` (`brew install mitmproxy`) and assert `mitm_privacy.network_coverage == "CAPTURED"` in `--json` / `report.json`.
+> - Scans with both hard blockers and incomplete checks now exit `2` (blockers take precedence over `3`).
 
 ---
 
@@ -102,7 +113,13 @@ Exit codes:
 
 ### Local Only (MIT Open-Source — No API Key Required)
 
-Add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
+In Claude Code, run this once:
+
+```bash
+claude mcp add --scope user reviewgate -- uvx --from reviewgate-ios-mcp reviewgate mcp
+```
+
+For other clients, add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
 
 ```json
 {

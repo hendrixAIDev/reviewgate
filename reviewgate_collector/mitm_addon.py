@@ -99,9 +99,30 @@ def detect_sensitive_signals(url: str, headers: dict, body_text: str) -> list:
 class ReviewGateCapture:
     def __init__(self):
         self.out_path = os.environ.get("REVIEWGATE_MITM_OUT", "/tmp/reviewgate_mitm.jsonl")
+        self.ready_path = os.environ.get("REVIEWGATE_MITM_READY", "")
+        self.run_id = os.environ.get("REVIEWGATE_MITM_RUN_ID", "")
         os.makedirs(os.path.dirname(self.out_path) or ".", exist_ok=True)
         with open(self.out_path, "w", encoding="utf-8") as f:
             f.write("")
+
+    def running(self):
+        """Called by mitmproxy after the proxy listener is active; writes per-run readiness proof."""
+        if not self.ready_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.ready_path) or ".", exist_ok=True)
+            listen_port = getattr(getattr(ctx, "options", None), "listen_port", None)
+            payload = {
+                "ready": True,
+                "run_id": self.run_id,
+                "port": listen_port,
+                "pid": os.getpid(),
+                "ts": round(time.time(), 3),
+            }
+            with open(self.ready_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+        except Exception as exc:
+            ctx.log.warn(f"ReviewGateCapture ready marker write failed: {exc}")
 
     def _emit(self, record: dict):
         try:
