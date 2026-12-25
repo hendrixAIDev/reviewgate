@@ -7,6 +7,23 @@
 
 ---
 
+## Corrections (2026-12-25)
+
+On 2026-12-25 we re-checked the manifest, crash and iPad findings against each app's current source code and Apple's documentation. We didn't rebuild or rerun the apps, and we didn't re-check the text size and contrast warnings. These claims in the original report were wrong or too strong, and the sections below are now corrected. The contact sheet images are the originals, so their labels can still show a withdrawn finding.
+
+| Original claim | Now | Why |
+|---|---|---|
+| 10/10 apps have an `ITMS-91053` manifest gap | **8/10** | `live-wallpaper` was a false positive. It sets `PHAssetCreationRequest.creationDate`, a Photos property, and ReviewGate read it as a file timestamp API. `Finance for Teens` uses no Required-Reason API in its own code. The symbols most likely come from the Firebase and Google Sign-In SDKs it links, which are responsible for their own manifests |
+| 4/10 apps have genuine visual or runtime blockers | **3/10** | The `metro-mate-ios` blank screen and crash are unconfirmed. Version 2.1.1 is live on the App Store, the repo has working iPad screenshots, and we found no cause in the code. Our simulator setup is the likelier explanation |
+| `CardWise` needs in-app account deletion (`5.1.1(v)`) | **Withdrawn** | The app has no accounts. ReviewGate matched `signUp` inside `signUpBonus`, a credit card offer |
+| `live-wallpaper` pushes its main button off-screen, ignores Dark Mode and letterboxes on iPad | **Withdrawn as defects** | The screen already scrolls, and the author set the app to light mode and iPhone only. The truncated title stands |
+| `App Click Cal` should move to `NavigationStack` | **Use `.navigationViewStyle(.stack)`** | The app supports iOS 15.6, and `NavigationStack` needs iOS 16 |
+| A manifest gap is a mandatory blocker | **A risk** | In the tables below, `REJECTION_RISK` for a manifest gap means a possible `ITMS-91053` email or refused upload, not a certain rejection. Apple's docs say undeclared use isn't accepted by App Store Connect, but `metro-mate-ios` shipped 2.1.1 with no manifest in its repo |
+
+Both false positives are fixed in ReviewGate's source rules, with tests in `tests/test_source_privacy_rules.py`. If something here is still wrong about your app, please open an issue.
+
+---
+
 ## 1. Selection Methodology (Zero Cherry-Picking)
 
 1. Searched GitHub for 2025–2026 open-source SwiftUI iOS apps (filtering out libraries, macOS-only apps, and every target previously used in Golden-9 or prior PoC batches).
@@ -16,14 +33,14 @@
 
 ---
 
-## 2. 100% Honest Headline Results
+## 2. Headline Results (corrected 2026-12-25)
 
-| Metric | Result | Transparent Breakdown |
+| Metric | Result | Breakdown |
 |---|---:|---|
-| **Combined `REJECTION_RISK`** | **10 / 10 (100%)** | Every app triggered at least one hard blocker — driven primarily by Apple's mandatory `ITMS-91053` Required-Reason API privacy manifest rule (`10/10`) and real visual/runtime blockers (`4/10` genuine + `1/10` unsigned CloudKit sim crash). |
-| **Apple `ITMS-91053` Privacy Manifest Blocker** | **10 / 10 (100%)** | **9 / 10** shipped **no app-level `PrivacyInfo.xcprivacy`** while linking `UserDefaults` and/or `FileTimestamp`. The **1 / 10** that *did* ship an app-level manifest (`CardWise`) **still failed** because its embedded `PlugIns/CardWiseWidget.appex` called `UserDefaults` without its own `PrivacyInfo.xcprivacy`. |
-| **Visual / Runtime Hard Blockers (`2.1` / `4.0`)** | **4 / 10 genuine** *(+1 unsigned sim crash)* | `App Click Cal` (blank iPad detail pane), `Finance for Teens` (blank iPad detail pane), `Metronome` (permanent blank screen across all 6 viewports + crash), `RickMortyLLM` (real Swift `fatalError` in `AppConfig.openAIKey` on cold launch). *Transparent disclosure:* `CardWise`'s cold-launch crash traced to `PFCloudKitContainerProvider` (unsigned CloudKit entitlement under `CODE_SIGNING_ALLOWED=NO`), not an app logic bug. |
-| **Visual / Accessibility Quality Warnings (`4.0` / `2.4.1` / HIG)** | **7 / 7 non-crashing apps (100%)** | Caught default-font truncation (`2/7`), hardcoded Light/Dark appearance (`3/7`), iPad letterbox (`1/7`), page-dot layout collision (`1/7`), low-contrast dark tab controls (`1/7`), clipped footer/rows (`3/7`), and 200% Dynamic Type truncation (`7/7`). |
+| **At least one finding to fix before submission** | **9 / 10** | Every app except `live-wallpaper`. |
+| **Privacy manifest gap (`ITMS-91053`)** | **8 / 10** | **7** apps use `UserDefaults` in their own code and have no `PrivacyInfo.xcprivacy`. `CardWise` has one for the app, but its embedded `PlugIns/CardWiseWidget.appex` uses `UserDefaults` without its own. |
+| **Visual / runtime blockers (`2.1` / `4.0`)** | **3 / 10** | `App Click Cal` (blank iPad detail pane), `Finance for Teens` (blank iPad detail pane), `RickMortyLLM` (Swift `fatalError` in `AppConfig.openAIKey` on cold launch when no key is set). Not counted: `Metronome` (`metro-mate-ios`), blank in our simulator run but unconfirmed, and `CardWise`, whose cold-launch crash traced to `PFCloudKitContainerProvider` (unsigned CloudKit entitlement under `CODE_SIGNING_ALLOWED=NO`), not an app bug. |
+| **Visual / Accessibility Quality Warnings (`4.0` / `2.4.1` / HIG)** | **7 / 7 non-crashing apps (100%)** | Caught default-font truncation (`2/7`), hardcoded Light/Dark appearance (`2/7`), page-dot layout collision (`1/7`), low-contrast dark tab controls (`1/7`), clipped footer/rows (`3/7`), and 200% Dynamic Type truncation (`7/7`). |
 | **Pre-ATT MITM Undeclared Trackers (`5.1.2`)** | **0 / 10** | `network_coverage: CAPTURED` on all 10 apps; **0 false positives**. |
 | **Safe TabBar Exploration (`--explore-tabs`)** | **4 / 10 apps explored deeper screens** | Discovered 5 additional unique tabs (`Finance for Teens` discovered `Profile` & `Budget Scenarios`, catching default-font card text truncation on the 2nd tab!). |
 | **Clean `PASS`** | **0 / 10** | Closest to clean: `journal-app-ios` was visually clean across all 5 default-font viewports (Light, Dark, iPhone Large, iPad) and only failed `ITMS-91053` + 200% Dynamic Type bottom-edge clipping. |
@@ -34,11 +51,11 @@
 
 | # | GitHub Repo (Stars, Created) | Verdict | Hard Blockers (`REJECTION_RISK`) | Quality Warnings | Explored Tabs | Notes / Root Cause |
 |---:|---|---|---|---:|---:|---|
-| 1 | `muhammadahmad665/live-wallpaper` (★29, 2025-04) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (`FileTimestamp`, no manifest) | 5 | 1 | Default title `"Live Wallpaper Creat..."`, Dark Mode ignored, iPhone SE CTA off-screen, iPad letterbox |
+| 1 | `muhammadahmad665/live-wallpaper` (★29, 2025-04) | `QUALITY_WARNING` | None (manifest finding withdrawn) | 3 | 1 | Default title `"Live Wallpaper Creat..."`. Light-only and iPhone-only by the author's settings |
 | 2 | `pushpendra996/apps-click-cal-ai-ios` (★25, 2025-05) | `REJECTION_RISK` | `2.1 / 4.0` **Blank iPad Detail Pane**; `5.1.1 / ITMS-91053` (`UserDefaults`) | 1 | 1 | Deprecated `NavigationView` without `.stack` breaks iPad; 200% `"Food Analy..."` |
-| 3 | `tanishq-ctrl/Finance-for-teens` (★12, 2025-01) | `REJECTION_RISK` | `2.1 / 4.0` **Blank iPad Detail Pane**; `5.1.1 / ITMS-91053` (`FileTimestamp`, `UserDefaults`) | 4 | 2 | `NavigationView` inside `TabView` blanks iPad; Tab Explorer caught `Budget` card truncation; StoreKit verify warning |
-| 4 | `alexfriedl/metro-mate-ios` (★8, 2025-06) | `REJECTION_RISK` | `2.1` **Permanent Blank Screen** + cold-boot crash; `5.1.1 / ITMS-91053` | 0 | 1 | White/black blank screen across all 6 viewports; exits to Home Screen during exploration |
-| 5 | `novus-tech-tw/CardWise` (★8, 2025-12, `CLAUDE.md`+`AGENTS.md`) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (**`CardWiseWidget.appex`** missing manifest); `2.1` crash* | 0 *(+5.1.1(v) static)* | 0 | *Crash traced to unsigned `PFCloudKitContainerProvider` in sim (`CODE_SIGNING_ALLOWED=NO`). Real `Widget.appex` `ITMS-91053` + `5.1.1(v)` account deletion catches!* |
+| 3 | `tanishq-ctrl/Finance-for-teens` (★12, 2025-01) | `REJECTION_RISK` | `2.1 / 4.0` **Blank iPad Detail Pane** (manifest finding withdrawn) | 4 | 2 | `NavigationView` inside `TabView` blanks iPad; Tab Explorer caught `Budget` card truncation; StoreKit verify warning |
+| 4 | `alexfriedl/metro-mate-ios` (★8, 2025-06) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (`UserDefaults`, `SystemBootTime`) | 0 | 1 | Blank in our simulator run with one crash report. Unconfirmed: version 2.1.1 is live on the App Store |
+| 5 | `novus-tech-tw/CardWise` (★8, 2025-12, `CLAUDE.md`+`AGENTS.md`) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (**`CardWiseWidget.appex`** missing manifest) | 0 | 0 | Simulator crash traced to our unsigned `PFCloudKitContainerProvider` build (`CODE_SIGNING_ALLOWED=NO`), not the app |
 | 6 | `aryansk/SkinCare.ai` (★6, 2025-09) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (`UserDefaults`) | 3 | 0 | Default-font `"Welcome to SkinCa..."` truncation, clipped footer on iPhone SE, cold-boot Camera alert |
 | 7 | `Sushant-Hande/journal-app-ios` (★3, 2026-07) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (`UserDefaults`) | 2 | 0 | Visually clean on default Light/Dark/iPad; clips `"New... Create..."` at 200% Dynamic Type |
 | 8 | `devpsoni/CitySights` (★2, 2025-08) | `REJECTION_RISK` | `5.1.1 / ITMS-91053` (`UserDefaults`) | 4 | 0 | Hardcoded `.padding(.bottom, 220)` smashes page dots over subtitle on iPhone SE; Dark Mode ignored |
@@ -63,16 +80,16 @@ NavigationView {
 ```
 - **After:**
 ```swift
-NavigationStack {
+NavigationView {
     VStack { /* Food Analysis UI */ }
         .navigationTitle("Food Analysis")
-        .navigationBarTitleDisplayMode(.inline)
 }
+.navigationViewStyle(.stack) // The app supports iOS 15.6; NavigationStack needs iOS 16
 ```
 
 ### Catch #2 — `Finance for Teens` (★12): Blank iPad Detail Panes + 200% Blowout + Hidden Tab Truncation
 ![Finance for Teens Annotated Contact Sheet](assets/02_finance_for_teens_ipad_blank.jpg)
-- **Apple Guidelines:** `Guideline 2.1 / 4.0 (iPad Empty Detail)`, `Guideline 5.1.1 / ITMS-91053`, `HIG Dynamic Type`
+- **Apple Guidelines:** `Guideline 2.1 / 4.0 (iPad Empty Detail)`, `HIG Dynamic Type`
 - **What ReviewGate Caught:**
   1. `ContentView.swift:257` wraps `ScrollView` in `NavigationView` inside a `TabView`, causing iPad Light & Dark to render empty detail canvases beneath the floating tab bar.
   2. At 200% Dynamic Type, `"Financial Lessons"` truncates to `"Financial L..."` and the card title explodes into `"Wel- / come to / the / World of / Finance / !"`.
@@ -97,26 +114,13 @@ NavigationStack {
 }
 ```
 
-### Catch #3 — `live Wallpaper` (★29): Default-Font Truncation, Ignored Dark Mode & Off-Screen CTA
+### Catch #3 — `live Wallpaper` (★29): Default-Font Title Truncation
 ![live Wallpaper Annotated Contact Sheet](assets/03_live_wallpaper_layout_darkmode.jpg)
-- **Apple Guidelines:** `Guideline 5.1.1 / ITMS-91053 (FileTimestamp)`, `Guideline 4.0 (Design)`, `Guideline 2.4.1 (iPad Compatibility)`
-- **What ReviewGate Caught:** On iPhone SE (default font!), `"Live Wallpaper Creator"` truncates to `"Live Wallpaper Creat..."`, `"Aspect Ratio Analysis"` clips at the bottom, and the primary `"Choose Your Video"` CTA is pushed off-screen. Dark Mode renders a blinding white canvas, and iPad runs letterboxed.
-- **Fix Snippet (`VideoSelectionView.swift`):**
+- **Apple Guidelines:** `Guideline 4.0 (Design)`
+- **What ReviewGate Caught:** On iPhone SE at the default font size, `"Live Wallpaper Creator"` truncates to `"Live Wallpaper Creat..."`.
+- **Corrected 2026-12-25:** The image also labels a manifest gap, an off-screen button, ignored Dark Mode and an iPad letterbox. The manifest finding was a false positive. The screen already scrolls to the button, and the author chose light mode and iPhone only.
+- **Fix Snippet:** use an inline title, which has a smaller font.
 ```swift
-// Wrap vertical hero + feature stack in ScrollView and use semantic backgrounds
-ScrollView {
-    VStack(spacing: 20) {
-        HeroSection()
-        FeaturesSection()
-    }
-    .padding()
-}
-.safeAreaInset(edge: .bottom) {
-    CallToActionSection(selectedItem: $selectedItem)
-        .padding()
-        .background(.ultraThinMaterial)
-}
-.background(Color(.systemBackground))
 .navigationBarTitleDisplayMode(.inline)
 ```
 

@@ -120,12 +120,14 @@ SOURCE_REQUIRED_REASON_PATTERNS: Dict[str, List[str]] = {
         r"\bNSUserDefaults\b",
         r"@AppStorage\b",
     ],
+    # A bare `.creationDate` is not enough: PHAsset, PHAssetCreationRequest and app models have one too.
+    # Match the file attribute keys, URL resource keys and UIDocument/NSDictionary accessors instead.
     "NSPrivacyAccessedAPICategoryFileTimestamp": [
-        r"\.creationDate\b",
-        r"\.modificationDate\b",
-        r"contentModificationDateKey",
-        r"NSFileCreationDate",
-        r"NSFileModificationDate",
+        r"\[[^\[\]]{0,300}?(?<![\w)\]?!\\])\.(?:creation|modification)Date\b",
+        r"\bFileAttributeKey\b[^\n]{0,80}\.(?:creation|modification)Date\b",
+        r"\b(?:creationDateKey|contentModificationDateKey)\b",
+        r"\b(?:NSFile|NSURL)(?:Creation|Modification|ContentModification)Date(?:Key)?\b",
+        r"\.file(?:Creation|Modification)Date\b",
     ],
     "NSPrivacyAccessedAPICategorySystemBootTime": [
         r"\.systemUptime\b",
@@ -161,8 +163,22 @@ STOREKIT_PATTERNS = {
     "privacy_link": r"(privacy\s+policy|privacyPolicy|privacyURL)",
 }
 
+# "Sign up" also names card and store offers (`signUpBonus`, `updateSignUpOffer(...)`, "Sign up bonus"),
+# so it only counts here when it reads as creating an account. Matched with re.IGNORECASE.
+_NOT_AN_OFFER = r"(?![\s_-]*(?:bonus|offer|reward|promo|incentive|goal|deadline|spend))"
+_ACCOUNT_SIGN_UP = (
+    r"signUp" + _NOT_AN_OFFER + r"\w*\s*\("
+    r"|signUp(?:View|Screen|Page|Form|Button|Link|Flow|Sheet|Controller|Request|Response|Success|Error"
+    r"|With|Using|User|Email|Password|Credential|Account)"
+    r"|(?-i:signUp\b)"
+    r"|Sign\s+Up\b" + _NOT_AN_OFFER
+)
+
 ACCOUNT_AUTH_PATTERNS = {
-    "account_creation_or_login": r"(ASAuthorizationAppleID|SignInWithApple|Auth\.auth\(\)|createUser\(|signUp|Create\s+Account|Sign\s+Up|registerAccount|OAuth)",
+    "account_creation_or_login": (
+        r"(ASAuthorizationAppleID|SignInWithApple|Auth\.auth\(\)|createUser\(|Create\s+Account"
+        r"|registerAccount|OAuth|" + _ACCOUNT_SIGN_UP + r")"
+    ),
     "account_deletion": r"(deleteAccount|deleteUser|Delete\s+Account|removeAccount|deactivateAccount)",
 }
 
