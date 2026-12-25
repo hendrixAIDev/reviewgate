@@ -447,3 +447,39 @@ jobs:
           set -euo pipefail
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+  github-release:
+    name: Create GitHub release (triggers Glama Auto-Release)
+    needs: [build, publish-pypi, publish-mcp-registry]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.build.result == 'success' && needs.publish-pypi.result == 'success' && (needs.publish-mcp-registry.result == 'success' || needs.publish-mcp-registry.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create v<version> release for this commit if it does not exist yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9A-Za-z._+-]+$'; then
+            echo "Invalid version in pyproject.toml: ${version}" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "[SKIP] Release ${tag} already exists"
+            exit 0
+          fi
+          gh release create "${tag}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "ReviewGate ${tag}" \
+            --generate-notes
+          echo "[OK] Created GitHub release ${tag} at ${GITHUB_SHA}"
