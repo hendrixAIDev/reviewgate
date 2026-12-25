@@ -198,21 +198,24 @@ Browse ReviewGate's tools, check its quality score, or test discovery in [MCP In
 
 We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zero cherry-picking. Full report + annotated contact sheets: [`showcase/BATCH10_AUDIT_REPORT.md`](showcase/BATCH10_AUDIT_REPORT.md).
 
-| # | Repository (2025–2026) | Verdict | Hard Blockers (`REJECTION_RISK`) | Warnings | Key Finding |
+> **Corrected 2026-12-25.** We re-checked the manifest, crash and iPad findings against each app's source code. Privacy manifest gaps hold for **8 of 10** apps, not 10, and visual or runtime blockers for **3 of 10**, not 4. The `live-wallpaper` manifest finding was a false positive, and the blank screen we recorded for `metro-mate-ios` is unconfirmed: the app is live on the App Store. [What changed and why](showcase/BATCH10_AUDIT_REPORT.md#corrections-2026-12-25).
+
+| # | Repository (2025–2026) | Verdict (corrected) | Findings to fix before submission | Warnings | Key Finding |
 |---:|---|---|---|---:|---|
-| 1 | `muhammadahmad665/live-wallpaper` (★29) | `REJECTION_RISK` | `ITMS-91053` (`FileTimestamp`) | 5 | Default title truncates, CTA off-screen on iPhone SE, Dark Mode ignored, iPad letterbox |
+| 1 | `muhammadahmad665/live-wallpaper` (★29) | `QUALITY_WARNING` | None (manifest finding withdrawn) | 3 | Default title truncates on iPhone SE. Light-only and iPhone-only by the author's own settings |
 | 2 | `pushpendra996/apps-click-cal-ai-ios` (★25) | `REJECTION_RISK` | `2.1/4.0` Blank iPad; `ITMS-91053` | 1 | Deprecated `NavigationView` blanks iPad Light & Dark; 200% `"Food Analy..."` |
-| 3 | `tanishq-ctrl/Finance-for-teens` (★12) | `REJECTION_RISK` | `2.1/4.0` Blank iPad; `ITMS-91053` | 4 | Blank iPad detail pane; 200% card blowout; Tab Explorer caught Budget tab truncation |
-| 4 | `alexfriedl/metro-mate-ios` (★8) | `REJECTION_RISK` | `2.1` Blank Screen + Crash; `ITMS-91053` | 0 | Permanent blank white/black screen across all 6 viewports; exits during exploration |
-| 5 | `novus-tech-tw/CardWise` (★8) | `REJECTION_RISK` | `ITMS-91053` (`Widget.appex`); `2.1` Crash* | 0 | Main app had `PrivacyInfo`, but `CardWiseWidget.appex` didn't (*sim crash = unsigned CloudKit) |
+| 3 | `tanishq-ctrl/Finance-for-teens` (★12) | `REJECTION_RISK` | `2.1/4.0` Blank iPad (manifest finding withdrawn) | 4 | Blank iPad detail pane; 200% card blowout; Tab Explorer caught Budget tab truncation |
+| 4 | `alexfriedl/metro-mate-ios` (★8) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`, `SystemBootTime`) | 0 | Blank screen and crash seen only in our simulator run, unconfirmed. Version 2.1.1 is live on the App Store |
+| 5 | `novus-tech-tw/CardWise` (★8) | `REJECTION_RISK` | `ITMS-91053` (`Widget.appex`) | 0 | Main app has `PrivacyInfo`, but `CardWiseWidget.appex` doesn't. The simulator crash came from our unsigned CloudKit build, not the app |
 | 6 | `aryansk/SkinCare.ai` (★6) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`) | 3 | Default-font `"Welcome to SkinCa..."` truncation, clipped footer, cold-boot Camera alert |
 | 7 | `Sushant-Hande/journal-app-ios` (★3) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`) | 2 | Visually clean on default Light/Dark/iPad; clips `"New... Create..."` at 200% font |
 | 8 | `devpsoni/CitySights` (★2) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`) | 4 | Hardcoded `.padding(.bottom, 220)` smashes page dots into subtitle on iPhone SE |
 | 9 | `joshuacleetus/RickMortyLLM` (★2) | `REJECTION_RISK` | `2.1` Cold-Boot `fatalError`; `ITMS-91053` | 0 | Real Swift crash: `LandingView.hasOpenAIKey` triggers `fatalError()` in `AppConfig` |
 | 10 | `BrunoFelalaga/penOCR` (★2) | `REJECTION_RISK` | `ITMS-91053` (`UserDefaults`) | 3 | Near-invisible dark-grey Gallery/Saved tabs on black canvas; 200% alert cut off |
 
-- **10/10** flagged Required-Reason API manifest gaps consistent with `ITMS-91053` (including 1 app that forgot its embedded `CardWiseWidget.appex`)
-- **4/10** had genuine `2.1 / 4.0` hard blockers (+1 unsigned simulator CloudKit crash, transparently disclosed)
+- **8/10** use a Required-Reason API without declaring it in a privacy manifest (including 1 app whose embedded `CardWiseWidget.appex` has none)
+- **3/10** had genuine `2.1 / 4.0` blockers: two blank iPad layouts and one launch crash
+- For a manifest gap, `REJECTION_RISK` means a possible `ITMS-91053` email or refused upload, not a certain rejection. At least one app here is on the App Store without a manifest in its repo
 - **7/7** running apps had visual / HIG / accessibility warnings
 - **0** undeclared tracker hosts flagged in the captured cold-launch pre-ATT window across this 10-app cohort
 
