@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -299,6 +300,55 @@ def collect_sim_error_logs(udid: str, exe_name: str) -> Dict[str, Any]:
     }
 
 
+def _parse_launched_pid(stdout: str) -> Optional[int]:
+    """Parse PID from `xcrun simctl launch` output (e.g. `com.example.app: 12345`)."""
+    m = re.search(r":\s*(\d+)\s*$", (stdout or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def _verify_hook_log_ndjson(
+    stdout: str,
+    *,
+    expected_prefix: str,
+    launched_pid: Optional[int] = None,
+) -> bool:
+    """Verify a genuine structured `log show --style ndjson` entry from the hooked app process.
+
+    Rejects compact/text lines and `/usr/bin/log`'s own diagnostic argument echoes (e.g.
+    `log run noninteractively ... '--predicate' 'eventMessage CONTAINS ...'`).
+    """
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        ev_type = entry.get("eventType")
+        if ev_type is not None and ev_type != "logEvent":
+            continue
+        proc_path = str(entry.get("processImagePath") or "")
+        if proc_path == "/usr/bin/log" or proc_path.endswith("/log"):
+            continue
+        msg = entry.get("eventMessage")
+        if not isinstance(msg, str) or not msg.startswith(expected_prefix):
+            continue
+        if "--predicate" in msg or "log run noninteractively" in msg:
+            continue
+        if launched_pid is not None:
+            pid_val = entry.get("processID")
+            if pid_val is not None:
+                if pid_val != launched_pid:
+                    continue
+            elif f"pid={launched_pid}" not in msg:
+                continue
+        return True
+    return False
+
+
 def run_mitm_privacy_probe(
     udid: str,
     bundle_id: str,
@@ -334,11 +384,12 @@ def run_mitm_privacy_probe(
     mitm_jsonl = artifact_dir / "mitm_flows.jsonl"
     mitm_ready_file = artifact_dir / "mitm_ready.json"
     mitm_log = artifact_dir / "mitmdump.log"
-    if mitm_ready_file.exists():
-        try:
-            mitm_ready_file.unlink()
-        except OSError:
-            pass
+    for stale_path in (mitm_ready_file, mitm_jsonl):
+        if stale_path.exists():
+            try:
+                stale_path.unlink()
+            except OSError:
+                pass
     upstream = detect_host_upstream_proxy()
 
     run_cmd(["xcrun", "simctl", "privacy", udid, "reset", "all", bundle_id], timeout=20)
@@ -367,7 +418,8 @@ def run_mitm_privacy_probe(
     crashed_during_mitm = False
     mitm_startup_rc: Optional[int] = None
     mitm_pre_term_rc: Optional[int] = None
-    expected_hook_marker = f"[ReviewGateHook] Active -> 127.0.0.1:{port}"
+    launched_pid: Optional[int] = None
+    expected_hook_prefix = f"[ReviewGateHook] Active -> 127.0.0.1:{port} run={run_id}"
     try:
         time.sleep(2.0)
         mitm_startup_rc = mitm_proc.poll()
@@ -376,8 +428,10 @@ def run_mitm_privacy_probe(
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_HOST"] = "127.0.0.1"
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_PORT"] = str(port)
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_ENABLED"] = "1"
+        launch_env["SIMCTL_CHILD_REVIEWGATE_RUN_ID"] = run_id
 
-        run_cmd(["xcrun", "simctl", "launch", udid, bundle_id], env=launch_env, timeout=30)
+        launch_res = run_cmd(["xcrun", "simctl", "launch", udid, bundle_id], env=launch_env, timeout=30)
+        launched_pid = _parse_launched_pid(launch_res.stdout)
         first_wait = min(5, duration_sec)
         time.sleep(first_wait)
         survived_5s = check_process_running(udid, exe_name, bundle_id)
@@ -388,11 +442,15 @@ def run_mitm_privacy_probe(
         crashed_during_mitm = not alive_end
 
         log_chk = run_cmd(
-            ["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "2m", "--style", "compact",
-             "--predicate", f'eventMessage CONTAINS "{expected_hook_marker}"'],
+            ["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "2m", "--style", "ndjson",
+             "--predicate", f'eventMessage BEGINSWITH "{expected_hook_prefix}"'],
             timeout=20,
         )
-        hook_loaded = expected_hook_marker in (log_chk.stdout or "")
+        hook_loaded = _verify_hook_log_ndjson(
+            log_chk.stdout or "",
+            expected_prefix=expected_hook_prefix,
+            launched_pid=launched_pid,
+        )
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=15)
         mitm_pre_term_rc = mitm_proc.poll()
     finally:
@@ -489,16 +547,13 @@ def run_mitm_privacy_probe(
     elif mitm_pre_term_rc is not None:
         network_coverage = "UNKNOWN"
         coverage_reason = f"mitmdump exited before capture finished (code {mitm_pre_term_rc})"
-    elif len(flows) > 0:
-        network_coverage = "CAPTURED"
-    elif addon_ready and hook_loaded:
-        network_coverage = "CAPTURED"
-    elif not addon_ready and not hook_loaded:
-        network_coverage = "UNKNOWN"
-        coverage_reason = "neither mitmproxy addon readiness nor current-run proxy hook was confirmed"
     elif not addon_ready:
         network_coverage = "UNKNOWN"
         coverage_reason = "mitmproxy addon did not confirm listener readiness for this run"
+    elif len(flows) > 0:
+        network_coverage = "CAPTURED"
+    elif hook_loaded:
+        network_coverage = "CAPTURED"
     else:
         network_coverage = "UNKNOWN"
         coverage_reason = "proxy hook did not confirm active interception for this launch"
