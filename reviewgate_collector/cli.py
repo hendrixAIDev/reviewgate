@@ -630,7 +630,22 @@ def _cmd_check_mac(args: argparse.Namespace) -> int:
             print(f"\nCloud Verdict: {cv.get('verdict_id')} (strategy={cv.get('strategy')}, provider={cv.get('provider_used')})")
         elif report.get("cloud_status") == "payment_required_or_trial_available":
             print("\nCloud synthesis skipped (no active API key). Run `reviewgate billing trial` for 3 free cloud runs.")
+        elif report.get("cloud_status") == "error":
+            ce = report.get("cloud_error") if isinstance(report.get("cloud_error"), dict) else {}
+            err_code = str(ce.get("error") or "cloud_error")
+            status_code = ce.get("status_code")
+            status_str = f" (HTTP {status_code})" if status_code else ""
+            msg = str(ce.get("message") or safe_error_message(err_code, "Cloud macOS audit request failed."))
+            print(f"\n[ReviewGate Cloud Error{status_str}]: {msg}", file=sys.stderr)
+            if status_code == 402 or err_code == "quota_exceeded":
+                print(
+                    "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
+                    "and automatically activate your paid key with zero copy-paste.",
+                    file=sys.stderr,
+                )
 
+    if report.get("cloud_status") == "error":
+        return 4
     return 2 if report.get("overall_status") == "BLOCKER" else 0
 
 

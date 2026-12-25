@@ -48,11 +48,37 @@ def validate_verdict_payload(data: Any, *, require_provider: bool = True) -> Dic
     for req_list in ("hard_rejection_risks", "quality_warnings"):
         if req_list not in data or not _is_valid_finding_list(data[req_list]):
             raise ValueError(f"Cloud Verdict response has an invalid or missing {req_list} list.")
-    for opt_list in ("build_environment_errors", "audit_completeness_errors"):
+    for opt_list in (
+        "build_environment_errors",
+        "build_entitlement_errors",
+        "audit_completeness_errors",
+        "incomplete_checks",
+    ):
         if opt_list in data and data[opt_list] is not None and not _is_valid_finding_list(data[opt_list]):
             raise ValueError(f"Cloud Verdict response has an invalid {opt_list} list.")
     if "agent_fix_prompt" in data and data["agent_fix_prompt"] is not None and not isinstance(data["agent_fix_prompt"], str):
         raise ValueError("Cloud Verdict response has an invalid agent_fix_prompt.")
+
+    hard_risks = data["hard_rejection_risks"]
+    warnings = data["quality_warnings"]
+    build_errors = (data.get("build_environment_errors") or []) + (data.get("build_entitlement_errors") or [])
+    completeness_errors = (data.get("audit_completeness_errors") or []) + (data.get("incomplete_checks") or [])
+
+    if hard_risks:
+        expected_status = "REJECTION_RISK"
+    elif build_errors:
+        expected_status = "BUILD_ENTITLEMENT_ERROR"
+    elif completeness_errors:
+        expected_status = "INCOMPLETE_AUDIT"
+    elif warnings:
+        expected_status = "QUALITY_WARNING"
+    else:
+        expected_status = "PASS"
+
+    if status != expected_status:
+        raise ValueError(
+            f"Cloud Verdict overall_status ({status}) contradicts findings (expected {expected_status})."
+        )
     return data
 
 

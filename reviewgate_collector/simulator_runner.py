@@ -20,6 +20,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -329,8 +330,15 @@ def run_mitm_privacy_probe(
 
     proxy_dylib = ensure_proxy_hook_dylib()
     port = find_free_port()
+    run_id = uuid.uuid4().hex
     mitm_jsonl = artifact_dir / "mitm_flows.jsonl"
+    mitm_ready_file = artifact_dir / "mitm_ready.json"
     mitm_log = artifact_dir / "mitmdump.log"
+    if mitm_ready_file.exists():
+        try:
+            mitm_ready_file.unlink()
+        except OSError:
+            pass
     upstream = detect_host_upstream_proxy()
 
     run_cmd(["xcrun", "simctl", "privacy", udid, "reset", "all", bundle_id], timeout=20)
@@ -348,6 +356,8 @@ def run_mitm_privacy_probe(
 
     mitm_env = build_minimal_apple_env()
     mitm_env["REVIEWGATE_MITM_OUT"] = str(mitm_jsonl)
+    mitm_env["REVIEWGATE_MITM_READY"] = str(mitm_ready_file)
+    mitm_env["REVIEWGATE_MITM_RUN_ID"] = run_id
 
     with open(mitm_log, "w", encoding="utf-8") as logf:
         mitm_proc = subprocess.Popen(mitm_cmd, env=mitm_env, stdout=logf, stderr=subprocess.STDOUT)
@@ -357,6 +367,7 @@ def run_mitm_privacy_probe(
     crashed_during_mitm = False
     mitm_startup_rc: Optional[int] = None
     mitm_pre_term_rc: Optional[int] = None
+    expected_hook_marker = f"[ReviewGateHook] Active -> 127.0.0.1:{port}"
     try:
         time.sleep(2.0)
         mitm_startup_rc = mitm_proc.poll()
@@ -378,10 +389,10 @@ def run_mitm_privacy_probe(
 
         log_chk = run_cmd(
             ["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "2m", "--style", "compact",
-             "--predicate", 'eventMessage CONTAINS "[ReviewGateHook]"'],
+             "--predicate", f'eventMessage CONTAINS "{expected_hook_marker}"'],
             timeout=20,
         )
-        hook_loaded = "[ReviewGateHook]" in log_chk.stdout
+        hook_loaded = expected_hook_marker in (log_chk.stdout or "")
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=15)
         mitm_pre_term_rc = mitm_proc.poll()
     finally:
@@ -390,6 +401,18 @@ def run_mitm_privacy_probe(
             mitm_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             mitm_proc.kill()
+
+    addon_ready = False
+    if mitm_ready_file.exists():
+        try:
+            ready_data = json.loads(mitm_ready_file.read_text(encoding="utf-8"))
+            addon_ready = (
+                isinstance(ready_data, dict)
+                and ready_data.get("ready") is True
+                and ready_data.get("run_id") == run_id
+            )
+        except Exception:
+            addon_ready = False
 
     flow_file_exists = mitm_jsonl.exists()
     flows = []
@@ -466,11 +489,19 @@ def run_mitm_privacy_probe(
     elif mitm_pre_term_rc is not None:
         network_coverage = "UNKNOWN"
         coverage_reason = f"mitmdump exited before capture finished (code {mitm_pre_term_rc})"
-    elif not flow_file_exists and not hook_loaded:
-        network_coverage = "UNKNOWN"
-        coverage_reason = "mitmproxy capture did not initialize (no flow log or proxy hook detected)"
-    else:
+    elif len(flows) > 0:
         network_coverage = "CAPTURED"
+    elif addon_ready and hook_loaded:
+        network_coverage = "CAPTURED"
+    elif not addon_ready and not hook_loaded:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "neither mitmproxy addon readiness nor current-run proxy hook was confirmed"
+    elif not addon_ready:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "mitmproxy addon did not confirm listener readiness for this run"
+    else:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "proxy hook did not confirm active interception for this launch"
 
     if network_coverage == "UNKNOWN" and coverage_reason:
         findings.append(f"INCOMPLETE_AUDIT (5.1.2): Pre-ATT network capture failed ({coverage_reason})")
@@ -480,6 +511,7 @@ def run_mitm_privacy_probe(
         "network_coverage": network_coverage,
         "coverage_reason": coverage_reason,
         "upstream_proxy": upstream,
+        "addon_ready": addon_ready,
         "hook_loaded": hook_loaded,
         "survived_5s": survived_5s,
         "crashed_during_mitm": crashed_during_mitm,

@@ -1085,13 +1085,8 @@ def run_rejection_rescue(
     ):
         if field in cloud and cloud[field] is not None:
             result[field] = cloud[field]
-    cloud_draft = cloud.get("resolution_center_reply_draft")
-    if (
-        isinstance(cloud_draft, str)
-        and re.search(r"\[[^\]]+\]", cloud_draft)
-        and "[Your name]" in cloud_draft
-    ):
-        result["resolution_center_reply_draft"] = cloud_draft
+    # Keep the local deterministic [blank]-templated reply draft authoritative so alternate/LLM servers
+    # can never replace it with unverified claims.
     if key_meta.get("auto_redeemed"):
         result["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
 

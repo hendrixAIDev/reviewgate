@@ -46,6 +46,7 @@ from .billing_client import (
     AGENT_UPGRADE_HINT,
     BillingApiError,
     resolve_api_key_for_verdict,
+    safe_error_message,
 )
 from .environment_doctor import (
     CODESIGN_BIN,
@@ -2770,11 +2771,15 @@ def audit_macos_bundle(
                 if key_meta.get("auto_redeemed"):
                     report["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
             except BillingApiError as exc:
+                is_quota = exc.status_code == 402 or exc.error_code == "quota_exceeded"
                 report["cloud_status"] = "error"
-                report["cloud_error"] = {
+                cloud_err: Dict[str, Any] = {
                     "error": exc.error_code,
                     "status_code": exc.status_code,
-                    "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+                    "message": safe_error_message(exc.error_code, "Cloud macOS audit request failed."),
                 }
+                if is_quota:
+                    cloud_err["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+                report["cloud_error"] = cloud_err
 
     return report

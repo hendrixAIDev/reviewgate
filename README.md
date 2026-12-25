@@ -100,7 +100,7 @@ Exit codes for `reviewgate check` (with or without a cloud verdict):
 - `4` — Configuration, local vault permission, billing, auth (`401`/`402`/`403`/`429`), or cloud verdict error (including malformed upstream response; local findings are still displayed)
 
 Exit codes for `reviewgate check-mac`:
-- `0` — `PASS` or `WARNING` | `1` — Unsafe bundle or unexpected failure | `2` — `BLOCKER` | `3` — Environment setup failure | `4` — Configuration or billing error
+- `0` — `PASS` or `WARNING` | `1` — Unsafe bundle or unexpected failure | `2` — `BLOCKER` | `3` — Environment setup failure | `4` — Configuration, billing, or cloud error (local findings still displayed)
 
 > **CI migration note (v0.3.0 -> v0.3.1):**
 > - Free local iOS scans with a hard blocker now exit `2` (previously `0`), matching the table above.
