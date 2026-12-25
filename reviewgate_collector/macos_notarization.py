@@ -467,7 +467,31 @@ def _is_within_root(candidate: Path, root: Path) -> bool:
         return False
 
 
-def _validate_bundle_tree_safety(bundle_root: Path) -> None:
+_ALLOWED_DMG_APPLICATIONS_TARGETS = frozenset({"/Applications", "/System/Applications"})
+
+
+def _is_allowed_dmg_applications_symlink(
+    entry: Path,
+    current_dir: Path,
+    resolved_root: Path,
+    raw_target: str,
+) -> bool:
+    """Allow ONLY a standard drag-install `Applications -> /Applications` symlink at a mounted .dmg root."""
+    if current_dir != resolved_root or entry.name != "Applications":
+        return False
+    if "\x00" in raw_target or not os.path.isabs(raw_target):
+        return False
+    normalized_raw = raw_target.rstrip("/")
+    if normalized_raw not in _ALLOWED_DMG_APPLICATIONS_TARGETS:
+        return False
+    try:
+        resolved_target = os.path.realpath(raw_target)
+    except OSError:
+        return False
+    return resolved_target in _ALLOWED_DMG_APPLICATIONS_TARGETS
+
+
+def _validate_bundle_tree_safety(bundle_root: Path, *, allow_dmg_applications_symlink: bool = False) -> None:
     """Walk bundle_root without following symlinks; fail closed on escaping symlinks, special files, or I/O errors."""
     try:
         resolved_root = bundle_root.resolve(strict=True)
@@ -480,6 +504,7 @@ def _validate_bundle_tree_safety(bundle_root: Path) -> None:
     try:
         for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False, onerror=_on_walk_error):
             current_dir = Path(dirpath)
+            pruned_dirnames: List[str] = []
             for name in list(dirnames) + list(filenames):
                 entry = current_dir / name
                 try:
@@ -507,6 +532,11 @@ def _validate_bundle_tree_safety(bundle_root: Path) -> None:
                             "symlink_escape_rejected",
                             "Bundle contains a malformed symlink target.",
                         )
+                    if allow_dmg_applications_symlink and _is_allowed_dmg_applications_symlink(
+                        entry, current_dir, resolved_root, raw_target
+                    ):
+                        pruned_dirnames.append(name)
+                        continue
                     if os.path.isabs(raw_target):
                         resolved_target = Path(os.path.realpath(raw_target))
                     else:
@@ -516,6 +546,10 @@ def _validate_bundle_tree_safety(bundle_root: Path) -> None:
                             "symlink_escape_rejected",
                             "Bundle contains a symlink escaping the bundle root directory.",
                         )
+            if pruned_dirnames:
+                for pname in pruned_dirnames:
+                    if pname in dirnames:
+                        dirnames.remove(pname)
     except MacOSBundleSecurityError:
         raise
     except OSError:
@@ -2622,11 +2656,14 @@ def audit_macos_bundle(
                 )
 
             # Validate EVERY mounted volume under mount_root before inspecting any .app
+            # Standard macOS .dmg images include a top-level `Applications -> /Applications` drag-install symlink;
+            # ignore ONLY that exact root symlink (never traversing it), then strictly validate each `.app` bundle.
             app_candidates: List[Path] = []
             for mp in attached_mps:
-                _validate_bundle_tree_safety(mp)
+                _validate_bundle_tree_safety(mp, allow_dmg_applications_symlink=True)
                 for p in sorted(mp.iterdir()):
                     if p.suffix.lower() == ".app" and p.is_dir() and not os.path.islink(p):
+                        _validate_bundle_tree_safety(p, allow_dmg_applications_symlink=False)
                         app_candidates.append(p)
 
             if not app_candidates:

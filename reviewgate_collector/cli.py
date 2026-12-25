@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import DEFAULT_REVIEWGATE_API_URL
+from . import DEFAULT_REVIEWGATE_API_URL, __version__
 from .billing_client import (
     DEFAULT_POLL_INTERVAL_SECONDS,
     BillingApiError,
@@ -38,7 +38,7 @@ from .macos_notarization import (
     _validate_user_path_syntax,
     audit_macos_bundle,
 )
-from .local_result import EXIT_CODES, headline_for_verdict, summarize_local_result
+from .local_result import EXIT_CODES, headline_for_verdict, summarize_local_result, validate_verdict_payload
 from .proxy_hook.builder import ensure_proxy_hook_dylib
 from .rejection_rescue import (
     VALID_RESCUE_FRAMEWORKS,
@@ -178,7 +178,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             explicit_api_url=args.api_url,
             include_cloud_verdict=include_cloud,
         )
-    except (ValueError, BillingApiError) as exc:
+    except (ValueError, BillingApiError, PermissionError, OSError) as exc:
         _print_check_error(args, *_cli_safe_error(exc))
         return 4
     if key_meta.get("auto_redeemed") and not args.json:
@@ -257,6 +257,37 @@ def _cmd_check(args: argparse.Namespace) -> int:
     local = summarize_local_result(report)
     report["local_result"] = local
 
+    raw_verdict = report.get("verdict")
+    verdict: dict | None = None
+    if raw_verdict is not None:
+        try:
+            verdict = validate_verdict_payload(raw_verdict, require_provider=False)
+        except ValueError:
+            err_msg = safe_error_message("malformed_upstream_response")
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "error": "malformed_upstream_response",
+                            "status_code": 0,
+                            "message": err_msg,
+                            "detail": {},
+                            "local_result": local,
+                            "artifact_dir": report.get("artifact_dir"),
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"\n=== ReviewGate Audit: {report['app_name']} ({report['bundle_id']}) ===")
+                print(f"Artifacts:     {report['artifact_dir']}")
+                print("\nThe local scan finished. Only the cloud verdict is missing.", flush=True)
+                _print_local_result(local)
+                print(f"\nLocal result: {local['headline']}", flush=True)
+                print(f"\n[ReviewGate Cloud Verdict Error]: {err_msg}", file=sys.stderr)
+            return 4
+
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
@@ -268,9 +299,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"MITM Trackers: {report['mitm_privacy'].get('undeclared_tracker_hosts', [])}")
         print(f"Content Hosts: {report['mitm_privacy'].get('observed_content_domains', [])}")
 
-        verdict = report.get("verdict")
-        if verdict:
-            print(f"\nVerdict Status: {verdict['overall_status']} (provider={verdict['provider_used']})")
+        if verdict is not None:
+            print(f"\nVerdict Status: {verdict['overall_status']} (provider={verdict.get('provider_used') or 'unknown'})")
             print(f"Hard Rejection Risks ({len(verdict['hard_rejection_risks'])}):")
             for r in verdict["hard_rejection_risks"]:
                 print(f"  - [Guideline {r['guideline']}] {r['title']}: {r['evidence']}")
@@ -287,7 +317,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     print(f"  - [{c['guideline']}] {c['title']}: {c['evidence']}")
             if verdict.get("agent_fix_prompt"):
                 print(f"\n--- Agent Fix Prompt ---\n{verdict['agent_fix_prompt']}")
-            if local["skipped_optional_checks"]:
+            cloud_has_skip = any(
+                w.get("category") == "network_check_skipped" for w in verdict["quality_warnings"]
+            )
+            if local["skipped_optional_checks"] and not cloud_has_skip:
                 print("\nSkipped (optional):")
                 for item in local["skipped_optional_checks"]:
                     print(f"  - {item}")
@@ -301,8 +334,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     "run `reviewgate billing trial` for 3 free runs."
                 )
 
-    verdict = report.get("verdict")
-    if verdict:
+    if verdict is not None:
         return EXIT_CODES.get(str(verdict.get("overall_status")), 3)
     return local["exit_code"]
 
@@ -320,6 +352,8 @@ def _cli_safe_error(exc: Exception) -> tuple[str, str]:
     known = _cli_known_secrets()
     if isinstance(exc, BillingApiError):
         return exc.error_code, redact_sensitive_text(safe_error_message(exc.error_code), known)
+    if isinstance(exc, (PermissionError, OSError)):
+        return "vault_permission_error", "Could not access local ReviewGate credentials vault; check permissions on ~/.reviewgate."
     err_lower = str(exc).lower()
     if "wait_seconds" in err_lower:
         return "invalid_wait_seconds", "Invalid wait_seconds; expected an integer between 0 and 120."
@@ -717,6 +751,7 @@ def main(argv=None) -> int:
         prog="reviewgate",
         description="ReviewGate — Unified Apple Release & Rejection Gate CLI (iOS Simulator + macOS Notarization + Rejection Rescue)",
     )
+    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doctor = sub.add_parser("doctor", help="Inspect macOS, Xcode, iOS Simulator runtimes/devices, and Mach-O readiness")

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reviewgate-ios-mcp"
-version = "0.3.0"
+version = "0.3.1"
 description = "Unified Apple Release & Rejection Gate CLI + MCP Server (iOS Simulator, macOS Notarization & Rejection Rescue)"
 readme = "README.md"
 license = { text = "MIT" }

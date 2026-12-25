@@ -34,7 +34,7 @@ from .macos_notarization import (
     MacOSBundleSecurityError,
     audit_macos_bundle,
 )
-from .local_result import headline_for_verdict, summarize_local_result
+from .local_result import headline_for_verdict, summarize_local_result, validate_verdict_payload
 from .privacy_storekit_rules import run_static_bundle_audit
 from .rejection_rescue import (
     VALID_RESCUE_FRAMEWORKS,
@@ -266,6 +266,26 @@ def live_simulator_audit(
             indent=2,
             ensure_ascii=False,
         )
+    except (PermissionError, OSError):
+        return json.dumps(
+            {
+                "error": "vault_permission_error",
+                "status_code": 500,
+                "message": "Could not access local ReviewGate credentials vault; check permissions on ~/.reviewgate.",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    except BillingApiError as exc:
+        return json.dumps(
+            {
+                "error": exc.error_code,
+                "status_code": exc.status_code,
+                "message": safe_error_message(exc.error_code, "Cloud Verdict billing setup failed."),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
 
     known_secrets = _known_secrets_for_redaction([api_key, primary_key, fallback_key])
     try:
@@ -296,7 +316,7 @@ def live_simulator_audit(
             ),
             "billing_meta": key_meta,
         }
-        if exc.status_code in (401, 402, 403, 429):
+        if exc.status_code == 402 or exc.error_code == "quota_exceeded":
             payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
         if exc.local_report:
             payload["local_result"] = _redact_recursive(summarize_local_result(exc.local_report), known_secrets)
@@ -328,25 +348,59 @@ def live_simulator_audit(
             ensure_ascii=False,
         )
 
-    local = summarize_local_result(res)
+    try:
+        local = summarize_local_result(res)
+        raw_verdict = res.get("verdict")
+        validated_verdict: Optional[Dict[str, Any]] = None
+        if raw_verdict is not None:
+            try:
+                validated_verdict = validate_verdict_payload(raw_verdict, require_provider=False)
+            except ValueError:
+                return json.dumps(
+                    {
+                        "error": "malformed_upstream_response",
+                        "status_code": 0,
+                        "message": safe_error_message("malformed_upstream_response"),
+                        "billing_meta": key_meta,
+                        "local_result": _redact_recursive(local, known_secrets),
+                        "artifact_dir": res.get("artifact_dir"),
+                        "contact_sheet": (res.get("visual_matrix") or {}).get("contact_sheet"),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
 
-    out = {
-        "result": headline_for_verdict(res["verdict"]) if res.get("verdict") else local["headline"],
-        "app_name": res["app_name"],
-        "bundle_id": res["bundle_id"],
-        "elapsed_sec": res["elapsed_sec"],
-        "artifact_dir": res["artifact_dir"],
-        "contact_sheet": res["visual_matrix"].get("contact_sheet"),
-        "explored_screens": res["visual_matrix"].get("exploration", {}).get("discovered_screens", []),
-        "undeclared_tracker_hosts": res["mitm_privacy"].get("undeclared_tracker_hosts", []),
-        "observed_content_domains": res["mitm_privacy"].get("observed_content_domains", []),
-        "static_summary_findings": res["static_manifest"].get("summary_findings", []),
-        "local_result": _redact_recursive(local, known_secrets),
-        "verdict": _sanitize_verdict_for_mcp(res.get("verdict"), known_secrets),
-    }
-    if key_meta.get("auto_redeemed"):
-        out["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
-    return json.dumps(out, indent=2, ensure_ascii=False)
+        out = {
+            "result": headline_for_verdict(validated_verdict) if validated_verdict is not None else local["headline"],
+            "app_name": res["app_name"],
+            "bundle_id": res["bundle_id"],
+            "elapsed_sec": res["elapsed_sec"],
+            "artifact_dir": res["artifact_dir"],
+            "contact_sheet": (res.get("visual_matrix") or {}).get("contact_sheet"),
+            "explored_screens": ((res.get("visual_matrix") or {}).get("exploration") or {}).get("discovered_screens", []),
+            "undeclared_tracker_hosts": (res.get("mitm_privacy") or {}).get("undeclared_tracker_hosts", []),
+            "observed_content_domains": (res.get("mitm_privacy") or {}).get("observed_content_domains", []),
+            "static_summary_findings": (res.get("static_manifest") or {}).get("summary_findings", []),
+            "local_result": _redact_recursive(local, known_secrets),
+            "verdict": _sanitize_verdict_for_mcp(validated_verdict, known_secrets),
+        }
+        if key_meta.get("auto_redeemed"):
+            out["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
+        return json.dumps(out, indent=2, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps(
+            _redact_recursive(
+                {
+                    "status": "error",
+                    "error": "scan_failed",
+                    "message": unexpected_error_message(exc),
+                    "agent_hint": UNEXPECTED_ERROR_HINT,
+                },
+                known_secrets,
+            ),
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 @mcp.tool()

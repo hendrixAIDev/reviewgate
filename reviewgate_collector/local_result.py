@@ -15,6 +15,46 @@ EXIT_CODES = {
     "BUILD_ENTITLEMENT_ERROR": 3,
 }
 
+VALID_VERDICT_STATUSES = frozenset(EXIT_CODES.keys())
+
+
+def _is_valid_finding_list(items: Any) -> bool:
+    if not isinstance(items, list):
+        return False
+    for entry in items:
+        if not isinstance(entry, dict):
+            return False
+        for key in ("guideline", "title", "evidence"):
+            val = entry.get(key)
+            if not isinstance(val, str):
+                return False
+    return True
+
+
+def validate_verdict_payload(data: Any, *, require_provider: bool = True) -> Dict[str, Any]:
+    """Validate a Cloud Verdict payload; raise ValueError if malformed or incomplete."""
+    if not isinstance(data, dict):
+        raise ValueError("Cloud Verdict response must be a JSON object.")
+    status = data.get("overall_status")
+    if not isinstance(status, str) or status not in VALID_VERDICT_STATUSES:
+        raise ValueError("Cloud Verdict response has an invalid or missing overall_status.")
+    if require_provider:
+        provider = data.get("provider_used")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Cloud Verdict response is missing provider_used.")
+    elif "provider_used" in data and data["provider_used"] is not None:
+        if not isinstance(data["provider_used"], str) or not data["provider_used"].strip():
+            raise ValueError("Cloud Verdict response has an invalid provider_used.")
+    for req_list in ("hard_rejection_risks", "quality_warnings"):
+        if req_list not in data or not _is_valid_finding_list(data[req_list]):
+            raise ValueError(f"Cloud Verdict response has an invalid or missing {req_list} list.")
+    for opt_list in ("build_environment_errors", "audit_completeness_errors"):
+        if opt_list in data and data[opt_list] is not None and not _is_valid_finding_list(data[opt_list]):
+            raise ValueError(f"Cloud Verdict response has an invalid {opt_list} list.")
+    if "agent_fix_prompt" in data and data["agent_fix_prompt"] is not None and not isinstance(data["agent_fix_prompt"], str):
+        raise ValueError("Cloud Verdict response has an invalid agent_fix_prompt.")
+    return data
+
 
 def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
@@ -76,15 +116,17 @@ def summarize_local_result(report: Dict[str, Any]) -> Dict[str, Any]:
         ]
         incomplete.append("Screens: " + ("; ".join(dict.fromkeys(problems)) or "some screens weren't captured") + ".")
 
+    warning_count = len(warnings) + len(skipped)
+
     if blockers:
         status = "REJECTION_RISK"
         headline = f"FAIL: {_plural(len(blockers), 'problem')} to fix before you submit."
     elif incomplete:
         status = "INCOMPLETE_AUDIT"
         headline = "INCOMPLETE: some checks didn't finish, so this isn't a pass yet."
-    elif warnings:
+    elif warning_count:
         status = "QUALITY_WARNING"
-        headline = f"PASS WITH WARNINGS: no blockers found, {_plural(len(warnings), 'thing')} to look at."
+        headline = f"PASS WITH WARNINGS: no blockers found, {_plural(warning_count, 'thing')} to look at."
     else:
         status = "PASS"
         headline = "PASS: no blockers found."

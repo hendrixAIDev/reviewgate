@@ -42,6 +42,7 @@ from .environment_doctor import (
     require_trusted_apple_tool,
     select_simulator_devices as _doctor_select_simulator_devices,
 )
+from .local_result import summarize_local_result, validate_verdict_payload
 from .navigator import explore_additional_screens
 from .privacy_storekit_rules import evaluate_live_network_privacy, run_static_bundle_audit
 from .proxy_hook.builder import detect_developer_dir, ensure_proxy_hook_dylib
@@ -354,8 +355,11 @@ def run_mitm_privacy_probe(
     hook_loaded = False
     survived_5s = False
     crashed_during_mitm = False
+    mitm_startup_rc: Optional[int] = None
+    mitm_pre_term_rc: Optional[int] = None
     try:
         time.sleep(2.0)
+        mitm_startup_rc = mitm_proc.poll()
         launch_env = xcode_env()
         launch_env["SIMCTL_CHILD_DYLD_INSERT_LIBRARIES"] = str(proxy_dylib)
         launch_env["SIMCTL_CHILD_REVIEWGATE_PROXY_HOST"] = "127.0.0.1"
@@ -379,6 +383,7 @@ def run_mitm_privacy_probe(
         )
         hook_loaded = "[ReviewGateHook]" in log_chk.stdout
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=15)
+        mitm_pre_term_rc = mitm_proc.poll()
     finally:
         mitm_proc.terminate()
         try:
@@ -386,8 +391,9 @@ def run_mitm_privacy_probe(
         except subprocess.TimeoutExpired:
             mitm_proc.kill()
 
+    flow_file_exists = mitm_jsonl.exists()
     flows = []
-    if mitm_jsonl.exists():
+    if flow_file_exists:
         for line in mitm_jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
             if not line:
@@ -453,9 +459,26 @@ def run_mitm_privacy_probe(
     if plaintext_http_urls:
         findings.append(f"QUALITY_WARNING (ATS): {len(plaintext_http_urls)} plaintext HTTP request(s) observed")
 
+    coverage_reason: Optional[str] = None
+    if mitm_startup_rc is not None:
+        network_coverage = "UNKNOWN"
+        coverage_reason = f"mitmdump exited during startup (code {mitm_startup_rc})"
+    elif mitm_pre_term_rc is not None:
+        network_coverage = "UNKNOWN"
+        coverage_reason = f"mitmdump exited before capture finished (code {mitm_pre_term_rc})"
+    elif not flow_file_exists and not hook_loaded:
+        network_coverage = "UNKNOWN"
+        coverage_reason = "mitmproxy capture did not initialize (no flow log or proxy hook detected)"
+    else:
+        network_coverage = "CAPTURED"
+
+    if network_coverage == "UNKNOWN" and coverage_reason:
+        findings.append(f"INCOMPLETE_AUDIT (5.1.2): Pre-ATT network capture failed ({coverage_reason})")
+
     har_summary = {
         "duration_sec": duration_sec,
-        "network_coverage": "CAPTURED",
+        "network_coverage": network_coverage,
+        "coverage_reason": coverage_reason,
         "upstream_proxy": upstream,
         "hook_loaded": hook_loaded,
         "survived_5s": survived_5s,
@@ -729,16 +752,36 @@ def submit_to_verdict_api(
                 "sandbox_key_not_allowed_for_live_vlm",
                 "rate_limit_exceeded",
             ) else f"http_{resp.status_code}"
-            msg = f"{safe_error_message(err_code, f'Verdict API rejected request (HTTP {resp.status_code}).')} {AGENT_UPGRADE_HINT}"
+            base_msg = safe_error_message(err_code, f"Verdict API rejected request (HTTP {resp.status_code}).")
+            is_quota = resp.status_code == 402 or err_code == "quota_exceeded"
+            msg = f"{base_msg} {AGENT_UPGRADE_HINT}" if is_quota else base_msg
+            detail_payload: Dict[str, Any] = {"error": err_code}
+            if is_quota:
+                detail_payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
             raise BillingApiError(
                 redact_sensitive_text(msg, extra_secrets=(api_key, fallback_api_key)),
                 status_code=resp.status_code,
                 error_code=err_code,
-                detail={"error": err_code, "agent_upgrade_hint": AGENT_UPGRADE_HINT},
+                detail=detail_payload,
             )
 
         resp.raise_for_status()
-        return resp.json()
+        try:
+            raw_verdict = resp.json()
+        except Exception as exc:
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=resp.status_code,
+                error_code="malformed_upstream_response",
+            ) from exc
+        try:
+            return validate_verdict_payload(raw_verdict, require_provider=True)
+        except ValueError as exc:
+            raise BillingApiError(
+                safe_error_message("malformed_upstream_response"),
+                status_code=resp.status_code,
+                error_code="malformed_upstream_response",
+            ) from exc
 
 
 def _cloud_error_from(exc: Exception) -> BillingApiError:
@@ -842,6 +885,8 @@ def run_bundle_audit(
         "verdict": None,
         "elapsed_sec": round(time.time() - total_t0, 2),
     }
+
+    full_report["local_result"] = summarize_local_result(full_report)
 
     report_path = artifact_dir / "report.json"
     report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")

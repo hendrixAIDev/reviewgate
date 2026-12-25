@@ -54,7 +54,7 @@ VALID_STRATEGIES: Tuple[str, ...] = (
     "HYBRID_CODE_AND_REPLY",
 )
 
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\ufeff]")
 
 _CLOUD_RESCUE_ALLOWLIST_KEYS: Tuple[str, ...] = (
     "verdict_id",
@@ -523,10 +523,12 @@ _REPLY_LINES: Dict[str, str] = {
     "NOTARY-GET-TASK-ALLOW": "We removed the get-task-allow debug entitlement from [targets].",
     "NOTARY-DEVELOPER-ID": "We signed [the app and its helpers] with our Developer ID Application certificate.",
     "NOTARY-SIGNATURE": "We signed [the nested binaries], then the app itself.",
-    "GENERAL-REVIEW": "We fixed [the problem Apple described] by [what you changed]. To check it, [steps].",
+    "GENERAL-REVIEW": "[Describe what you changed or clarify how this works for the issue Apple described]. To check it, [steps].",
 }
 _DEMO_ACCOUNT_REPLY_LINE = (
-    "A demo account is in App Store Connect under App Review Information: [user name]. It needs no two-factor code and has [sample data] ready. To reach [the feature Apple asked about], [steps]."
+    "App Store Connect > App Review Information includes [demo account username/password or sign-in details] "
+    "([confirm whether two-factor authentication is disabled or how to verify]) and [sample data ready for review]. "
+    "To reach [the feature Apple asked about], [steps]."
 )
 
 
@@ -542,9 +544,9 @@ def _build_reply_draft(matched: List[Dict[str, Any]]) -> str:
         for m in matched
     ).replace("- GENERAL-REVIEW: ", "- ")
     intro = (
-        "Here is what you need to finish the review:"
+        "Here are the details to help complete the review ([clarification only / Build [new build number]]):"
         if all(is_demo(m) for m in matched)
-        else "Build [new build number] includes these changes:"
+        else "Regarding [Build [new build number] / our current submission], here are the updates:"
     )
     return (
         f"Hello App Review Team,\n\nThank you for your feedback on {codes}. {intro}\n\n{lines}\n\n"
@@ -1050,17 +1052,20 @@ def run_rejection_rescue(
             fallback_api_key=eff_fallback,
         )
     except BillingApiError as exc:
-        if exc.status_code == 402 or exc.error_code == "quota_exceeded":
+        is_quota = exc.status_code == 402 or exc.error_code == "quota_exceeded"
+        if is_quota:
             result["cloud_status"] = "payment_required_or_trial_available"
         else:
             result["cloud_status"] = "error"
-        result["cloud_error"] = {
+        cloud_err: Dict[str, Any] = {
             "error": exc.error_code,
             "status_code": exc.status_code,
             "message": safe_error_message(exc.error_code, "Cloud Rescue request failed."),
-            "agent_upgrade_hint": AGENT_UPGRADE_HINT,
         }
-        result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+        if is_quota:
+            cloud_err["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+            result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+        result["cloud_error"] = cloud_err
         return result
 
     result["mode"] = "cloud_rescue"
@@ -1075,12 +1080,18 @@ def run_rejection_rescue(
         "root_cause_analysis",
         "agent_fix_plan",
         "verification_checklist",
-        "resolution_center_reply_draft",
         "quota",
         "latency_ms",
     ):
         if field in cloud and cloud[field] is not None:
             result[field] = cloud[field]
+    cloud_draft = cloud.get("resolution_center_reply_draft")
+    if (
+        isinstance(cloud_draft, str)
+        and re.search(r"\[[^\]]+\]", cloud_draft)
+        and "[Your name]" in cloud_draft
+    ):
+        result["resolution_center_reply_draft"] = cloud_draft
     if key_meta.get("auto_redeemed"):
         result["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
 
