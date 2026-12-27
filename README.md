@@ -1,4 +1,4 @@
-# ReviewGate (v0.3.1)
+# ReviewGate (v0.3.2)
 
 **Unified Apple Release & Rejection Gate (iOS + macOS) CLI + MCP Server for Coding Agents.**
 
@@ -22,8 +22,13 @@ ReviewGate gives indie iOS & macOS developers and coding agents (Claude Code, Co
 - **Python 3.11+** (`uv` or `pipx`)
 - **Optional:** `mitmproxy` (`mitmdump`) on `PATH` for pre-ATT cold-launch MITM network capture
 
+> **PyPI package note:** Install `reviewgate-ios-mcp` — plain `reviewgate` on PyPI is an unrelated third-party package.
+
 ```bash
-# Recommended (uv from PyPI)
+# Zero-install via uvx (recommended)
+uvx --from reviewgate-ios-mcp reviewgate doctor
+
+# Or install globally via uv from PyPI
 uv tool install reviewgate-ios-mcp
 
 # Or via pipx from PyPI
@@ -41,23 +46,23 @@ uv tool install git+https://github.com/hendrixAIDev/reviewgate.git
 
 ```bash
 # Check macOS, Xcode, iOS Simulator runtimes/devices, and Mach-O tools
-reviewgate doctor
+uvx --from reviewgate-ios-mcp reviewgate doctor
 # Optional: create missing standard iPhone/iPad simulator slots (~1s) when iOS runtime is installed
-reviewgate doctor --create-missing-devices
+uvx --from reviewgate-ios-mcp reviewgate doctor --create-missing-devices
 
-# Build native iphonesimulator proxy hook (cached automatically on first run)
-reviewgate build-hook
+# Build your iOS app for the iOS Simulator (not physical iphoneos device)
+xcodebuild -scheme <YourScheme> -destination 'generic/platform=iOS Simulator' -derivedDataPath ./build build
 
 # Run local static + pre-ATT MITM + 6-viewport simulator audit
-reviewgate check /path/to/MyApp.app --explore-tabs
+uvx --from reviewgate-ios-mcp reviewgate check ./build/Build/Products/Debug-iphonesimulator/<YourApp>.app
 
 # Run read-only macOS Desktop Notarization & inside-out signing audit
-reviewgate check-mac /path/to/MyDesktopApp.app --channel developer_id
-reviewgate check-mac /path/to/MyDesktopApp.dmg --notary-log ./notary_log.json --cloud
+uvx --from reviewgate-ios-mcp reviewgate check-mac /path/to/MyDesktopApp.app --channel developer_id
+uvx --from reviewgate-ios-mcp reviewgate check-mac /path/to/MyDesktopApp.dmg --notary-log ./notary_log.json --cloud
 
 # Diagnose an App Store or macOS Notary rejection notice
-reviewgate rescue --text "Guideline 4.2 - Minimum Functionality..." --framework swiftui
-reviewgate rescue --file ./apple_rejection.txt --bundle /path/to/MyApp.app --platform ios
+uvx --from reviewgate-ios-mcp reviewgate rescue --text "Guideline 4.2 - Minimum Functionality..." --framework swiftui
+uvx --from reviewgate-ios-mcp reviewgate rescue --file ./apple_rejection.txt --bundle /path/to/MyApp.app --platform ios
 ```
 
 ### 2. Optional Cloud Guideline Verdict & Zero-Copy-Paste Agentic Checkout (3 Free Runs)
@@ -90,11 +95,11 @@ reviewgate billing status
 
 *(You can still export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
 
-Every iOS `reviewgate check` scan ends with one line: `PASS`, `PASS WITH WARNINGS`, `INCOMPLETE` or `FAIL`. Without `mitmproxy`, the pre-ATT network check is reported as a skipped optional warning (`PASS WITH WARNINGS`, exit `0`) rather than `INCOMPLETE`.
+Every iOS `reviewgate check` scan ends with one line: `PASS`, `PASS WITH WARNINGS`, `INCOMPLETE` or `FAIL`. Without `mitmproxy`, a clean local app earns `PASS` (`exit 0`, noting `1 optional check skipped — install mitmproxy for pre-ATT network capture`).
 
 Exit codes for `reviewgate check` (with or without a cloud verdict):
-- `0` — `PASS` or `QUALITY_WARNING` (no hard blockers; includes optional skipped `mitmproxy` warning)
-- `1` — Invalid `.app` bundle path or unexpected local scan failure
+- `0` — `PASS` or `QUALITY_WARNING` (no hard blockers; includes optional skipped `mitmproxy` note)
+- `1` — Invalid `.app` bundle path (including physical-device `iphoneos` builds) or unexpected local scan failure
 - `2` — `REJECTION_RISK` (hard App Store rejection blocker found locally or in Cloud Verdict)
 - `3` — `INCOMPLETE_AUDIT`, `BUILD_ENTITLEMENT_ERROR`, environment/Xcode setup error, simulator error, or timeout
 - `4` — Configuration, local vault permission, billing, auth (`401`/`402`/`403`/`429`), or cloud verdict error (including malformed upstream response; local findings are still displayed)
@@ -113,10 +118,14 @@ Exit codes for `reviewgate check-mac`:
 
 ### Local Only (MIT Open-Source — No API Key Required)
 
-In Claude Code, run this once:
+In Claude Code or Codex, run this once:
 
 ```bash
+# Claude Code
 claude mcp add --scope user reviewgate -- uvx --from reviewgate-ios-mcp reviewgate mcp
+
+# Codex CLI / Desktop
+codex mcp add reviewgate -- uvx --from reviewgate-ios-mcp reviewgate mcp
 ```
 
 For other clients, add ReviewGate to `.mcp.json`, `~/.claude.json`, or `.cursor/mcp.json` with **no** cloud environment variables — either zero-install via `uvx`:
@@ -196,9 +205,9 @@ Browse ReviewGate's tools, check its quality score, or test discovery in [MCP In
 
 ## Empirical Batch-10 Benchmark (Fresh 2025–2026 SwiftUI Apps)
 
-We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zero cherry-picking. Full report + annotated contact sheets: [`showcase/BATCH10_AUDIT_REPORT.md`](showcase/BATCH10_AUDIT_REPORT.md).
+We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zero cherry-picking. Full report + annotated contact sheets: [`showcase/BATCH10_AUDIT_REPORT.md`](https://github.com/hendrixAIDev/reviewgate/blob/main/showcase/BATCH10_AUDIT_REPORT.md).
 
-> **Corrected 2026-12-25.** We re-checked the manifest, crash and iPad findings against each app's source code. Privacy manifest gaps hold for **8 of 10** apps, not 10, and visual or runtime blockers for **3 of 10**, not 4. The `live-wallpaper` manifest finding was a false positive, and the blank screen we recorded for `metro-mate-ios` is unconfirmed: the app is live on the App Store. [What changed and why](showcase/BATCH10_AUDIT_REPORT.md#corrections-2026-12-25).
+> **Corrected 2026-12-25.** We re-checked the manifest, crash and iPad findings against each app's source code. Privacy manifest gaps hold for **8 of 10** apps, not 10, and visual or runtime blockers for **3 of 10**, not 4. The `live-wallpaper` manifest finding was a false positive, and the blank screen we recorded for `metro-mate-ios` is unconfirmed: the app is live on the App Store. [What changed and why](https://github.com/hendrixAIDev/reviewgate/blob/main/showcase/BATCH10_AUDIT_REPORT.md#corrections-2026-12-25).
 
 | # | Repository (2025–2026) | Verdict (corrected) | Findings to fix before submission | Warnings | Key Finding |
 |---:|---|---|---|---:|---|
@@ -223,6 +232,6 @@ We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zer
 
 ## License
 
-MIT License — see [`LICENSE`](LICENSE).
+MIT License — see [`LICENSE`](https://github.com/hendrixAIDev/reviewgate/blob/main/LICENSE).
 
 <!-- mcp-name: io.github.hendrixAIDev/reviewgate -->

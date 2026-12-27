@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
@@ -26,10 +26,12 @@ from .billing_client import (
     BillingApiError,
     _extract_error_code,
     clear_vault_key_exhaustion,
+    extract_sanitized_quota,
     mark_vault_key_exhausted,
     normalize_issuer_origin,
     resolve_api_key_for_verdict,
     safe_error_message,
+    update_vault_key_quota_hint,
 )
 from .environment_doctor import EnvironmentSetupError
 
@@ -799,10 +801,15 @@ def submit_rescue_to_cloud(
         except Exception:
             body = {}
         err_code = _extract_error_code(body if isinstance(body, dict) else {}, response.status_code)
+        detail_payload: Dict[str, Any] = {"error": err_code}
+        safe_quota = extract_sanitized_quota(body)
+        if safe_quota is not None:
+            detail_payload["quota"] = safe_quota
         raise BillingApiError(
             safe_error_message(err_code, "Cloud Rescue request failed."),
             status_code=response.status_code,
             error_code=err_code,
+            detail=detail_payload,
         )
 
     try:
@@ -850,7 +857,15 @@ def submit_rescue_to_cloud(
                     clear_vault_key_exhaustion(used_key, issuer_origin=issuer_origin)
                 except Exception:
                     pass
-            return _sanitize_cloud_rescue_response(resp.json())
+            cleaned = _sanitize_cloud_rescue_response(resp.json())
+            if used_key:
+                safe_q = extract_sanitized_quota(cleaned)
+                if safe_q is not None:
+                    try:
+                        update_vault_key_quota_hint(used_key, issuer_origin, int(safe_q["remaining"]))
+                    except Exception:
+                        pass
+            return cleaned
     except BillingApiError:
         raise
     except httpx.HTTPError:
@@ -944,6 +959,38 @@ def _collect_optional_bundle_evidence(
     }
 
 
+_FORBIDDEN_REPLY_CLAIMS_RE = re.compile(
+    r"\b(?:we\s+have\s+resolved|we\s+already\s+tested|we\s+have\s+already\s+tested|i\s+have\s+tested)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_tailored_reply_draft(draft: Any, fix_plan: Sequence[Dict[str, Any]]) -> bool:
+    """Accept a Cloud-tailored Resolution Center reply draft ONLY if it preserves honest [blank] placeholders
+    and makes zero fabricated completion claims."""
+    if not isinstance(draft, str):
+        return False
+    text = draft.strip()
+    if len(text) < 60 or len(text) > 2500:
+        return False
+    if not text.startswith("Hello App Review Team,"):
+        return False
+    if not text.endswith("[Your name]"):
+        return False
+    if _FORBIDDEN_REPLY_CLAIMS_RE.search(text):
+        return False
+    placeholders = re.findall(r"\[[^\]]{2,140}\]", text)
+    non_name_blanks = [p for p in placeholders if p.lower() != "[your name]"]
+    if len(non_name_blanks) < 2:
+        return False
+    # Never allow pasted agent_fix_plan instructions inside the reply draft
+    for step in fix_plan:
+        action = str(step.get("action") or "").strip()
+        if len(action) >= 24 and action in text:
+            return False
+    return True
+
+
 def run_rejection_rescue(
     rejection_text: str,
     *,
@@ -1015,6 +1062,11 @@ def run_rejection_rescue(
         **local_preview,
         "reply_draft_note": REPLY_DRAFT_NOTE,
     }
+    if not bundle_path.strip():
+        result["target_files_illustrative"] = True
+        result["target_files_note"] = (
+            "Illustrative file paths (no --bundle / source repository inspected)."
+        )
     if bundle_evidence is not None:
         result["bundle_evidence"] = bundle_evidence
     if bundle_warning is not None:
@@ -1032,13 +1084,21 @@ def run_rejection_rescue(
     eff_fallback = fallback_api_key or resolved_fallback
 
     if not primary_key or not effective_url:
-        result["cloud_status"] = "payment_required_or_trial_available"
-        result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
-        result["upgrade_options"] = {
-            "free_trial": "Call claim_free_trial() to activate 3 free Cloud Rescue/Verdict runs (no credit card required).",
-            "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
-            "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
-        }
+        if key_meta.get("trial_exhausted"):
+            result["cloud_status"] = "trial_exhausted"
+            result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+            result["upgrade_options"] = {
+                "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
+                "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
+            }
+        else:
+            result["cloud_status"] = "payment_required_or_trial_available"
+            result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+            result["upgrade_options"] = {
+                "free_trial": "Call claim_free_trial() to activate 3 free Cloud Rescue/Verdict runs (no credit card required).",
+                "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
+                "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
+            }
         return result
 
     try:
@@ -1053,15 +1113,14 @@ def run_rejection_rescue(
         )
     except BillingApiError as exc:
         is_quota = exc.status_code == 402 or exc.error_code == "quota_exceeded"
-        if is_quota:
-            result["cloud_status"] = "payment_required_or_trial_available"
-        else:
-            result["cloud_status"] = "error"
+        result["cloud_status"] = "error"
         cloud_err: Dict[str, Any] = {
             "error": exc.error_code,
             "status_code": exc.status_code,
             "message": safe_error_message(exc.error_code, "Cloud Rescue request failed."),
         }
+        if isinstance(exc.detail, dict) and isinstance(exc.detail.get("quota"), dict):
+            cloud_err["quota"] = exc.detail["quota"]
         if is_quota:
             cloud_err["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
             result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
@@ -1085,8 +1144,11 @@ def run_rejection_rescue(
     ):
         if field in cloud and cloud[field] is not None:
             result[field] = cloud[field]
-    # Keep the local deterministic [blank]-templated reply draft authoritative so alternate/LLM servers
-    # can never replace it with unverified claims.
+    # Accept a Cloud notice-tailored reply draft ONLY when it passes strict honest-[blank] validation;
+    # otherwise retain the local deterministic [blank]-templated reply draft.
+    cloud_draft = cloud.get("resolution_center_reply_draft")
+    if _is_safe_tailored_reply_draft(cloud_draft, result.get("agent_fix_plan") or []):
+        result["resolution_center_reply_draft"] = str(cloud_draft).strip()
     if key_meta.get("auto_redeemed"):
         result["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
 

@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Optional, Sequence
 
 from . import DEFAULT_REVIEWGATE_API_URL, __version__
 from .billing_client import (
@@ -21,6 +23,7 @@ from .billing_client import (
     _validate_wait_seconds,
     claim_trial_key,
     create_agent_payment_link,
+    format_quota_summary,
     get_billing_status,
     open_checkout_url_safely,
     read_vault,
@@ -146,6 +149,31 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready_for_live_simulator_audit"] else 1
 
 
+_RAW_LUMA_MATH_RE = re.compile(r"\s*\(body std_luma=[^)]*\)")
+_GUIDELINE_PREFIX_RE = re.compile(r"^guideline\s+", re.IGNORECASE)
+_EXPLORATION_STATUS_LABELS = {
+    "no_verifiable_transitions": "no extra tabs found",
+    "disabled": "tab exploration disabled",
+    "completed": "explored",
+}
+
+
+def _format_guideline_tag(raw_guideline: Any) -> str:
+    clean = _GUIDELINE_PREFIX_RE.sub("", str(raw_guideline or "").strip())
+    return f"Guideline {clean}" if clean else "Guideline"
+
+
+def _humanize_local_finding(text: Any) -> str:
+    out = _RAW_LUMA_MATH_RE.sub("", str(text or ""))
+    out = out.replace("Blank or near-solid screen detected", "Completely blank or near-solid screen detected")
+    return out
+
+
+def _humanize_exploration_status(status: Any) -> str:
+    key = str(status or "disabled").strip()
+    return _EXPLORATION_STATUS_LABELS.get(key, key.replace("_", " "))
+
+
 def _print_local_result(local: dict) -> None:
     for title, items in (
         ("Fix before you submit", local["blockers"]),
@@ -156,7 +184,7 @@ def _print_local_result(local: dict) -> None:
         if items:
             print(f"\n{title}:")
             for item in items:
-                print(f"  - {item}")
+                print(f"  - {_humanize_local_finding(item)}")
 
 
 def _print_check_error(args: argparse.Namespace, code: str, message: str, hint: str = "") -> None:
@@ -188,6 +216,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
             f"({info.get('key_preview', '****')}) from ~/.reviewgate/credentials.json"
         )
 
+    if (
+        key_meta.get("trial_exhausted")
+        and not args.local_only
+        and not args.api_key
+        and not args.json
+    ):
+        print(
+            "Note: Free trial cloud credits are exhausted (0 of 3 remaining) — running free local checks only. "
+            "Pass '--local-only' to silence this notice, or run 'reviewgate billing checkout' for Cloud Verdict.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _stderr_progress(step: int, total: int, message: str) -> None:
+        print(f"[{step}/{total}] {message}", file=sys.stderr, flush=True)
+
     try:
         report = run_bundle_audit(
             app_bundle=Path(args.app_bundle),
@@ -200,6 +244,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             api_key=primary_key,
             fallback_api_key=fallback_key,
             provider_override=args.provider,
+            progress_callback=None if args.json else _stderr_progress,
         )
     except EnvironmentSetupError as exc:
         payload = redact_sensitive_payload(exc.to_mcp_payload(), _cli_known_secrets())
@@ -242,6 +287,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 print(f"\nLocal result: {local['headline']}", flush=True)
             status = f" (HTTP {exc.status_code})" if exc.status_code else ""
             print(f"\n[ReviewGate Cloud Verdict Error{status}]: {exc}", file=sys.stderr)
+            q_line = format_quota_summary(exc.detail.get("quota") if isinstance(exc.detail, dict) else None)
+            if q_line:
+                print(f"Cloud Credits: {q_line}", file=sys.stderr)
             if exc.error_code == "quota_exceeded" or exc.status_code == 402:
                 print(
                     "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
@@ -295,18 +343,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Artifacts:     {report['artifact_dir']}")
         print(f"Contact Sheet: {report['visual_matrix'].get('contact_sheet')}")
         exp = report["visual_matrix"].get("exploration", {})
-        print(f"Explored UI:   {exp.get('discovered_count', 0)} additional unique screen(s) ({exp.get('status', 'disabled')})")
-        print(f"MITM Trackers: {report['mitm_privacy'].get('undeclared_tracker_hosts', [])}")
-        print(f"Content Hosts: {report['mitm_privacy'].get('observed_content_domains', [])}")
+        print(
+            f"Explored UI:   {exp.get('discovered_count', 0)} additional unique screen(s) "
+            f"({_humanize_exploration_status(exp.get('status', 'disabled'))})"
+        )
+        net = report.get("mitm_privacy") or {}
+        if str(net.get("network_coverage") or "").upper() == "SKIPPED":
+            print("Network Check: Skipped (optional — install mitmproxy for pre-ATT capture)")
+        else:
+            print(f"MITM Trackers: {net.get('undeclared_tracker_hosts', [])}")
+            print(f"Content Hosts: {net.get('observed_content_domains', [])}")
 
         if verdict is not None:
-            print(f"\nVerdict Status: {verdict['overall_status']} (provider={verdict.get('provider_used') or 'unknown'})")
+            print(f"\nVerdict Status: {verdict['overall_status']}")
             print(f"Hard Rejection Risks ({len(verdict['hard_rejection_risks'])}):")
             for r in verdict["hard_rejection_risks"]:
-                print(f"  - [Guideline {r['guideline']}] {r['title']}: {r['evidence']}")
+                print(f"  - [{_format_guideline_tag(r['guideline'])}] {r['title']}: {r['evidence']}")
             print(f"Quality Warnings ({len(verdict['quality_warnings'])}):")
             for w in verdict["quality_warnings"]:
-                print(f"  - [Guideline {w['guideline']}] {w['title']}: {w['evidence']}")
+                print(f"  - [{_format_guideline_tag(w['guideline'])}] {w['title']}: {w['evidence']}")
             if verdict.get("build_environment_errors"):
                 print(f"Build Entitlement Errors ({len(verdict['build_environment_errors'])}):")
                 for b in verdict["build_environment_errors"]:
@@ -324,15 +379,24 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 print("\nSkipped (optional):")
                 for item in local["skipped_optional_checks"]:
                     print(f"  - {item}")
+            q_line = format_quota_summary(verdict.get("quota"))
+            if q_line:
+                print(f"\nCloud Credits: {q_line}")
             print(f"\nResult: {headline_for_verdict(verdict)}")
         else:
             _print_local_result(local)
             print(f"\nResult: {local['headline']}")
             if not args.local_only:
-                print(
-                    "This covers the local checks. The cloud verdict also reads your screenshots against Apple's guidelines: "
-                    "run `reviewgate billing trial` for 3 free runs."
-                )
+                if key_meta.get("trial_exhausted"):
+                    print(
+                        "Cloud Verdict skipped (0 of 3 free trial runs remaining; "
+                        "upgrade with `reviewgate billing checkout --plan single_run` ($3.90) or `--plan indie_pro` ($29/mo))."
+                    )
+                else:
+                    print(
+                        "This covers the local checks. The cloud verdict also reads your screenshots against Apple's guidelines: "
+                        "run `reviewgate billing trial` for 3 free runs."
+                    )
 
     if verdict is not None:
         return EXIT_CODES.get(str(verdict.get("overall_status")), 3)
@@ -391,9 +455,13 @@ def _cmd_billing_trial(args: argparse.Namespace) -> int:
             )
         elif status == "existing_paid_key_preserved":
             print(f"Kept existing paid key ({res.get('key_preview')}, tier={res.get('tier')}). Use --force to overwrite.")
+        elif status == "existing_trial_key_active":
+            print(res.get("message") or f"You already have an active free trial key ({res.get('key_preview')}) configured.")
+        elif status in ("trial_exhausted", "trial_already_issued", "rate_limited"):
+            print(res.get("message") or json.dumps(res), file=sys.stderr)
         else:
             print(res.get("message") or json.dumps(res))
-    return 0 if res.get("status") in ("activated", "existing_paid_key_preserved") else 1
+    return 0 if res.get("status") in ("activated", "existing_paid_key_preserved", "existing_trial_key_active") else 1
 
 
 def _cmd_billing_checkout(args: argparse.Namespace) -> int:
@@ -540,10 +608,15 @@ def _cmd_billing_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     else:
+        if res.get("trial_exhausted"):
+            print("Status:            Free trial exhausted (0 of 3 runs remaining)")
+        elif not res["configured"] and res.get("trial_available"):
+            print("Status:            Not configured (3 free Cloud runs available — run 'reviewgate billing trial')")
         print(f"Configured:        {res['configured']}")
         print(f"Key Source:        {res['key_source']}")
         print(f"Tier:              {res.get('tier') or 'none'}")
-        print(f"Key Preview:       {res.get('key_preview') or 'none'}")
+        preview = res.get("key_preview") or res.get("exhausted_trial_key_preview") or "none"
+        print(f"Key Preview:       {preview}")
         if args.reveal and res.get("api_key"):
             print(f"API Key (raw):     {res['api_key']}")
         print(f"API URL:           {res['api_url']}")
@@ -552,17 +625,25 @@ def _cmd_billing_status(args: argparse.Namespace) -> int:
         if isinstance(res.get("quota"), dict):
             q = res["quota"]
             print(f"Quota:             {q.get('remaining')}/{q.get('free_quota_limit')} remaining (used={q.get('runs_used')})")
+        elif res.get("trial_exhausted"):
+            print("Quota:             0/3 remaining (free trial exhausted)")
         elif isinstance(res.get("quota_error"), dict):
             print(f"Quota Lookup Err:  {res['quota_error'].get('message')}")
+        if res.get("trial_exhausted"):
+            print(
+                "Next Step:         Upgrade with `reviewgate billing checkout --plan single_run` ($3.90) "
+                "or `--plan indie_pro` ($29/mo)."
+            )
     return 0
 
 
 def _cmd_check_mac(args: argparse.Namespace) -> int:
+    channel = "mac_app_store" if args.channel == "app_store" else args.channel
     try:
         report = audit_macos_bundle(
             bundle_path=args.bundle_path,
             notarytool_log_path=args.notary_log,
-            distribution_channel=args.channel,
+            distribution_channel=channel,
             submit_to_cloud=bool(args.cloud),
             api_url=args.api_url,
             api_key=args.api_key,
@@ -623,11 +704,26 @@ def _cmd_check_mac(args: argparse.Namespace) -> int:
         )
         print(f"Stapler:       {report.get('stapler_status')} | Gatekeeper: {report.get('gatekeeper_status')}")
         for f in report.get("findings") or []:
-            print(f"  - [{f.get('severity')}] ({f.get('code')}) {f.get('title')} [{f.get('path')}]")
+            affected = f.get("affected_paths") if isinstance(f.get("affected_paths"), list) else []
+            if len(affected) > 1:
+                shown = ", ".join(str(p) for p in affected[:5])
+                extra = f" (+{len(affected) - 5} more)" if len(affected) > 5 else ""
+                path_display = f"{shown}{extra}"
+            else:
+                path_display = str(f.get("path") or "")
+            print(f"  - [{f.get('severity')}] ({f.get('code')}) {f.get('title')} [{path_display}]")
             print(f"      Fix: {f.get('fix_recipe')}")
         if report.get("cloud_status") == "completed" and isinstance(report.get("cloud_verdict"), dict):
             cv = report["cloud_verdict"]
-            print(f"\nCloud Verdict: {cv.get('verdict_id')} (strategy={cv.get('strategy')}, provider={cv.get('provider_used')})")
+            print(f"\nCloud Verdict: {cv.get('verdict_id')} (strategy={cv.get('strategy')})")
+            q_line = format_quota_summary(cv.get("quota"))
+            if q_line:
+                print(f"Cloud Credits: {q_line}")
+        elif report.get("cloud_status") == "trial_exhausted":
+            print(
+                "\nCloud synthesis skipped (0 of 3 free trial runs remaining). "
+                "Upgrade with `reviewgate billing checkout --plan single_run` ($3.90) or `--plan indie_pro` ($29/mo)."
+            )
         elif report.get("cloud_status") == "payment_required_or_trial_available":
             print("\nCloud synthesis skipped (no active API key). Run `reviewgate billing trial` for 3 free cloud runs.")
         elif report.get("cloud_status") == "error":
@@ -637,6 +733,9 @@ def _cmd_check_mac(args: argparse.Namespace) -> int:
             status_str = f" (HTTP {status_code})" if status_code else ""
             msg = str(ce.get("message") or safe_error_message(err_code, "Cloud macOS audit request failed."))
             print(f"\n[ReviewGate Cloud Error{status_str}]: {msg}", file=sys.stderr)
+            q_line = format_quota_summary(ce.get("quota"))
+            if q_line:
+                print(f"Cloud Credits: {q_line}", file=sys.stderr)
             if status_code == 402 or err_code == "quota_exceeded":
                 print(
                     "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
@@ -727,21 +826,53 @@ def _cmd_rescue(args: argparse.Namespace) -> int:
         matched = report.get("matched_guidelines") or []
         print(f"Matched Rules: {', '.join(m.get('code', '') for m in matched)}")
         print(f"\nRoot Cause:\n  {report.get('root_cause_analysis')}")
-        print("\nAgent Fix Plan:")
+        illustrative = bool(report.get("target_files_illustrative"))
+        plan_header = (
+            "\nAgent Fix Plan (target files are illustrative — pass `--bundle` for binary evidence):"
+            if illustrative
+            else "\nAgent Fix Plan:"
+        )
+        print(plan_header)
         for step in report.get("agent_fix_plan") or []:
             files = ", ".join(step.get("target_files") or [])
-            print(f"  {step.get('step')}. [{step.get('guideline')}] {step.get('title')} ({files})")
+            files_label = f"example: {files}" if (illustrative and files) else files
+            print(f"  {step.get('step')}. [{step.get('guideline')}] {step.get('title')} ({files_label})")
             print(f"     {step.get('action')}")
         if report.get("resolution_center_reply_draft"):
             print(f"\n--- Resolution Center Reply Draft ---\n{report['resolution_center_reply_draft']}")
             if report.get("reply_draft_note"):
                 print(f"\n{report['reply_draft_note']}")
-        if report.get("cloud_status") == "payment_required_or_trial_available":
+        q_line = format_quota_summary(report.get("quota"))
+        if q_line:
+            print(f"\nCloud Credits: {q_line}")
+        if report.get("cloud_status") == "trial_exhausted":
+            print(
+                "\nCloud Rescue skipped (0 of 3 free trial runs remaining). "
+                "Local preview remains free with `--local-only`, or upgrade with "
+                "`reviewgate billing checkout --plan single_run` ($3.90) / `--plan indie_pro` ($29/mo)."
+            )
+        elif report.get("cloud_status") == "payment_required_or_trial_available":
             print(
                 "\nTip: Claim 3 free Cloud Rescue runs with `reviewgate billing trial` or buy credits with "
                 "`reviewgate billing checkout --plan single_run`."
             )
-    return 0
+        elif report.get("cloud_status") == "error":
+            ce = report.get("cloud_error") if isinstance(report.get("cloud_error"), dict) else {}
+            status_code = ce.get("status_code")
+            status_str = f" (HTTP {status_code})" if status_code else ""
+            err_code = str(ce.get("error") or "cloud_error")
+            msg = str(ce.get("message") or safe_error_message(err_code, "Cloud Rescue request failed."))
+            print(f"\n[ReviewGate Cloud Rescue Error{status_str}]: {msg}", file=sys.stderr)
+            ce_q = format_quota_summary(ce.get("quota"))
+            if ce_q:
+                print(f"Cloud Credits: {ce_q}", file=sys.stderr)
+            if status_code == 402 or err_code == "quota_exceeded":
+                print(
+                    "Run `reviewgate billing checkout --plan single_run` (or `--plan indie_pro`) to pay via Stripe / Apple Pay\n"
+                    "and automatically activate your paid key with zero copy-paste.",
+                    file=sys.stderr,
+                )
+    return 4 if report.get("cloud_status") == "error" else 0
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:
@@ -761,8 +892,43 @@ def _cmd_build_hook(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+class _CLIUsageError(Exception):
+    def __init__(self, message: str, usage: str) -> None:
+        super().__init__(message)
+        self.message = message
+        self.usage = usage
+
+
+class _ReviewGateArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _CLIUsageError(message, self.format_usage().strip())
+
+
+def mcp_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Dedicated entry point for `reviewgate-ios-mcp` (starts MCP stdio directly by default)."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
+        prog="reviewgate-ios-mcp",
+        description="ReviewGate MCP stdio server entry point (also available via `reviewgate mcp`).",
+    )
+    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        choices=["mcp"],
+        default="mcp",
+        help="Optional 'mcp' subcommand (starts MCP stdio server by default when omitted).",
+    )
+    parser.parse_args(raw_argv)
+    rc = _cmd_mcp(argparse.Namespace())
+    if argv is None:
+        sys.exit(rc)
+    return rc
+
+
+def main(argv=None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = _ReviewGateArgumentParser(
         prog="reviewgate",
         description="ReviewGate — Unified Apple Release & Rejection Gate CLI (iOS Simulator + macOS Notarization + Rejection Rescue)",
     )
@@ -807,9 +973,9 @@ def main(argv=None) -> int:
     p_check_mac.add_argument("--notary-log", default=None, help="Optional `xcrun notarytool log` JSON path")
     p_check_mac.add_argument(
         "--channel",
-        choices=list(VALID_DISTRIBUTION_CHANNELS),
+        choices=[*VALID_DISTRIBUTION_CHANNELS, "app_store"],
         default="developer_id",
-        help="Target macOS distribution channel (default: developer_id)",
+        help="Target macOS distribution channel (default: developer_id; 'app_store' aliases 'mac_app_store')",
     )
     p_check_mac.add_argument("--cloud", action="store_true", help="Submit scrubbed summary for Cloud synthesis")
     p_check_mac.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
@@ -894,7 +1060,28 @@ def main(argv=None) -> int:
     p_hook.add_argument("--force", action="store_true", help="Force rebuild even if cached")
     p_hook.set_defaults(func=_cmd_build_hook)
 
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(raw_argv)
+    except _CLIUsageError as exc:
+        if "--json" in raw_argv:
+            print(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "error": "invalid_arguments",
+                        "message": exc.message,
+                        "usage": exc.usage,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(exc.usage, file=sys.stderr)
+            print(f"{parser.prog}: error: {exc.message}", file=sys.stderr)
+        if argv is None:
+            sys.exit(2)
+        return 2
     rc = args.func(args)
     if argv is None:
         sys.exit(rc)

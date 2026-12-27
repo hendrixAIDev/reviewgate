@@ -34,7 +34,7 @@ APPLE_CLT_DIR = "/Library/Developer/CommandLineTools"
 XCODE_SELECT_SWITCH_CMD = "sudo xcode-select -s /Applications/Xcode.app/Contents/Developer"
 SIMULATOR_RUNTIME_DOWNLOAD_CMD = "xcodebuild -downloadPlatform iOS"
 SIMULATOR_RUNTIME_GUI_HINT = "Xcode -> Settings -> Components -> iOS -> Get"
-MITM_OPTIONAL_NOTE = "Optional — used for cold-launch pre-ATT network capture"
+MITM_OPTIONAL_NOTE = "Optional — used for cold-launch pre-ATT network capture (install optional pre-ATT capture with: brew install mitmproxy)"
 
 # Pinned macOS Apple system tool entry points (never resolved via arbitrary PATH)
 XCODE_SELECT_BIN = "/usr/bin/xcode-select"

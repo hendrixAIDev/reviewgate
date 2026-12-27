@@ -18,22 +18,26 @@ import plistlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import httpx
 
 from .billing_client import (
     AGENT_UPGRADE_HINT,
+    DEFAULT_REVIEWGATE_API_URL,
     BillingApiError,
+    extract_sanitized_quota,
     mark_vault_key_exhausted,
     normalize_issuer_origin,
     redact_sensitive_text,
     safe_error_message,
+    update_vault_key_quota_hint,
 )
 from .environment_doctor import (
     NETWORKSETUP_BIN,
@@ -160,12 +164,111 @@ def _recent_simulator_builds(limit: int = 3) -> List[str]:
     return [path for _mtime, path in sorted(builds, reverse=True)[:limit]]
 
 
+XCODEBUILD_SIM_RECIPE = (
+    "Build for the iOS Simulator first:\n"
+    "  xcodebuild -scheme <YourScheme> -destination 'generic/platform=iOS Simulator' -derivedDataPath ./build build\n"
+    "  reviewgate check ./build/Build/Products/Debug-iphonesimulator/<YourApp>.app"
+)
+
+_MACHO_MH_MAGIC = 0xFEEDFACE
+_MACHO_MH_CIGAM = 0xCEFAEDFE
+_MACHO_MH_MAGIC_64 = 0xFEEDFACF
+_MACHO_MH_CIGAM_64 = 0xCFFAEDFE
+_MACHO_FAT_MAGIC = 0xCAFEBABE
+_MACHO_FAT_CIGAM = 0xBEBAFECA
+_MACHO_FAT_MAGIC_64 = 0xCAFEBABF
+_MACHO_FAT_CIGAM_64 = 0xBFBAFECA
+_LC_VERSION_MIN_MACOSX = 0x24
+_LC_VERSION_MIN_IPHONEOS = 0x25
+_LC_BUILD_VERSION = 0x32
+_CPU_TYPE_ARM64 = 0x0100000C
+_PLATFORM_MACOS = 1
+_PLATFORM_IOS = 2
+_PLATFORM_IOSSIMULATOR = 7
+
+
+def _parse_macho_slice_platforms(buf: bytes, offset: int) -> Set[int]:
+    platforms: Set[int] = set()
+    if offset < 0 or offset + 28 > len(buf):
+        return platforms
+    magic = struct.unpack_from(">I", buf, offset)[0]
+    if magic in (_MACHO_MH_MAGIC_64, _MACHO_MH_MAGIC):
+        endian = ">"
+        is_64 = magic == _MACHO_MH_MAGIC_64
+    elif magic in (_MACHO_MH_CIGAM_64, _MACHO_MH_CIGAM):
+        endian = "<"
+        is_64 = magic == _MACHO_MH_CIGAM_64
+    else:
+        return platforms
+    header_size = 32 if is_64 else 28
+    if offset + header_size > len(buf):
+        return platforms
+    _m, cputype, _cpusub, _ft, ncmds, _sizeofcmds, _flags = struct.unpack_from(f"{endian}7I", buf, offset)
+    pos = offset + header_size
+    for _ in range(min(ncmds, 512)):
+        if pos + 8 > len(buf):
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}2I", buf, pos)
+        if cmdsize < 8 or pos + cmdsize > len(buf):
+            break
+        if cmd == _LC_BUILD_VERSION and cmdsize >= 24:
+            plat = struct.unpack_from(f"{endian}I", buf, pos + 8)[0]
+            platforms.add(plat)
+        elif cmd == _LC_VERSION_MIN_IPHONEOS:
+            # Legacy load command: ARM64 without LC_BUILD_VERSION indicates physical iOS device
+            if cputype == _CPU_TYPE_ARM64:
+                platforms.add(_PLATFORM_IOS)
+        elif cmd == _LC_VERSION_MIN_MACOSX:
+            platforms.add(_PLATFORM_MACOS)
+        pos += cmdsize
+    return platforms
+
+
+def _detect_macho_platforms(binary_path: Path) -> Set[int]:
+    """Read Mach-O platform IDs (1=MACOS, 2=IOS, 7=IOSSIMULATOR) directly from binary headers (<1ms)."""
+    try:
+        with open(binary_path, "rb") as f:
+            head = f.read(262_144)
+    except OSError:
+        return set()
+    if len(head) < 8:
+        return set()
+    magic = struct.unpack_from(">I", head, 0)[0]
+    if magic in (_MACHO_FAT_MAGIC, _MACHO_FAT_CIGAM, _MACHO_FAT_MAGIC_64, _MACHO_FAT_CIGAM_64):
+        endian = ">" if magic in (_MACHO_FAT_MAGIC, _MACHO_FAT_MAGIC_64) else "<"
+        is_fat64 = magic in (_MACHO_FAT_MAGIC_64, _MACHO_FAT_CIGAM_64)
+        nfat = struct.unpack_from(f"{endian}I", head, 4)[0]
+        entry_size = 32 if is_fat64 else 20
+        out: Set[int] = set()
+        for idx in range(min(nfat, 16)):
+            epos = 8 + idx * entry_size
+            if epos + entry_size > len(head):
+                break
+            if is_fat64:
+                _ct, _cs, slice_off, _sz, _al, _res = struct.unpack_from(f"{endian}IIQQII", head, epos)
+            else:
+                _ct, _cs, slice_off, _sz, _al = struct.unpack_from(f"{endian}5I", head, epos)
+            if slice_off + 65_536 <= len(head):
+                out.update(_parse_macho_slice_platforms(head, slice_off))
+            else:
+                try:
+                    with open(binary_path, "rb") as f:
+                        f.seek(slice_off)
+                        slice_buf = f.read(131_072)
+                    out.update(_parse_macho_slice_platforms(slice_buf, 0))
+                except OSError:
+                    pass
+        return out
+    return _parse_macho_slice_platforms(head, 0)
+
+
 def _find_build_hint() -> str:
     builds = _recent_simulator_builds()
     if builds:
-        return "Recent simulator builds on this Mac:\n" + "\n".join(f'  "{b}"' for b in builds)
+        return "Recent simulator builds on this Mac:\n" + "\n".join(f'  "{b}"' for b in builds) + "\n\n" + XCODEBUILD_SIM_RECIPE
     return (
-        "Build the app for a simulator in Xcode first. The .app is then under "
+        f"{XCODEBUILD_SIM_RECIPE}\n\n"
+        "Or build in Xcode for an iOS Simulator destination — the .app is under "
         "~/Library/Developer/Xcode/DerivedData/<YourApp>/Build/Products/Debug-iphonesimulator/."
     )
 
@@ -176,7 +279,7 @@ def _last_line(text: Any, limit: int = 240) -> str:
 
 
 def validate_app_bundle(app_bundle: Path) -> Tuple[str, str, str]:
-    """Ensure the input is a valid pre-built `.app` bundle (never raw git source)."""
+    """Ensure the input is a valid pre-built iOS Simulator `.app` bundle (never raw git source or device archive)."""
     if not app_bundle.exists():
         raise AppBundleError("app_not_found", f"There's no app at {app_bundle}.", _find_build_hint())
     if app_bundle.suffix != ".app" or not app_bundle.is_dir():
@@ -190,18 +293,65 @@ def validate_app_bundle(app_bundle: Path) -> Tuple[str, str, str]:
         raise AppBundleError(
             "missing_info_plist",
             f"{app_bundle} has no Info.plist, so it isn't an iOS simulator build.",
-            "For a Mac app, run `reviewgate check-mac` instead." if (app_bundle / "Contents").is_dir() else _find_build_hint(),
+            f"For a Mac app, run `reviewgate check-mac \"{app_bundle}\"` instead." if (app_bundle / "Contents").is_dir() else _find_build_hint(),
         )
     try:
         with open(plist_path, "rb") as f:
             data = plistlib.load(f)
     except Exception:
         raise AppBundleError("unreadable_info_plist", f"The Info.plist in {app_bundle} can't be read. Build the app again.")
+    if not isinstance(data, dict):
+        raise AppBundleError("unreadable_info_plist", f"The Info.plist in {app_bundle} can't be read. Build the app again.")
     bundle_id = str(data.get("CFBundleIdentifier") or "")
-    exe_name = str(data.get("CFBundleExecutable") or app_bundle.stem)
+    raw_exe = str(data.get("CFBundleExecutable") or "").strip()
+    exe_name = raw_exe or app_bundle.stem
     app_display_name = str(data.get("CFBundleDisplayName") or data.get("CFBundleName") or app_bundle.stem)
     if not bundle_id:
         raise AppBundleError("missing_bundle_id", f"The Info.plist in {app_bundle} has no bundle identifier. Set one in Xcode and build again.")
+
+    # Fast-fail (<0.5s) on macOS bundles or physical-device (iphoneos) builds before booting any simulator
+    dt_platform = str(data.get("DTPlatformName") or "").strip().lower()
+    supported_platforms = [
+        str(p).strip().lower()
+        for p in (data.get("CFBundleSupportedPlatforms") or [])
+        if isinstance(p, str) and p.strip()
+    ]
+    if dt_platform == "macosx" or ("macosx" in supported_platforms and "iphonesimulator" not in supported_platforms):
+        raise AppBundleError(
+            "macos_bundle_not_ios",
+            f"{app_bundle.name} was built for macOS, not the iOS Simulator.",
+            f"Run `reviewgate check-mac \"{app_bundle}\"` for macOS notarization and signing checks.",
+        )
+    if dt_platform == "iphoneos" or ("iphoneos" in supported_platforms and "iphonesimulator" not in supported_platforms):
+        raise AppBundleError(
+            "device_build_not_simulator",
+            f"{app_bundle.name} was built for physical iOS devices (iphoneos), not the iOS Simulator.",
+            XCODEBUILD_SIM_RECIPE,
+        )
+
+    exe_path = app_bundle / exe_name
+    if raw_exe and not exe_path.is_file():
+        raise AppBundleError(
+            "missing_executable",
+            f"{app_bundle.name} is missing its executable '{raw_exe}' declared in Info.plist.",
+            XCODEBUILD_SIM_RECIPE,
+        )
+
+    if exe_path.is_file():
+        macho_platforms = _detect_macho_platforms(exe_path)
+        if _PLATFORM_IOS in macho_platforms and _PLATFORM_IOSSIMULATOR not in macho_platforms:
+            raise AppBundleError(
+                "device_build_not_simulator",
+                f"{app_bundle.name} contains a physical-device iOS binary (iphoneos), not an iOS Simulator binary.",
+                XCODEBUILD_SIM_RECIPE,
+            )
+        if _PLATFORM_MACOS in macho_platforms and _PLATFORM_IOSSIMULATOR not in macho_platforms:
+            raise AppBundleError(
+                "macos_bundle_not_ios",
+                f"{app_bundle.name} contains a macOS binary, not an iOS Simulator binary.",
+                f"Run `reviewgate check-mac \"{app_bundle}\"` instead.",
+            )
+
     return bundle_id, exe_name, app_display_name
 
 
@@ -349,6 +499,22 @@ def _verify_hook_log_ndjson(
     return False
 
 
+def _emit_progress(
+    progress_callback: Optional[Callable[[int, int, str], None]],
+    step: int,
+    total: int,
+    message: str,
+    started_at: Optional[float] = None,
+) -> None:
+    if progress_callback is None:
+        return
+    try:
+        suffix = f" (+{int(max(0.0, time.time() - started_at))}s)" if started_at is not None else ""
+        progress_callback(step, total, f"{message}{suffix}")
+    except Exception:
+        pass
+
+
 def run_mitm_privacy_probe(
     udid: str,
     bundle_id: str,
@@ -356,11 +522,22 @@ def run_mitm_privacy_probe(
     static_report: Dict[str, Any],
     artifact_dir: Path,
     duration_sec: int = 25,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    progress_step: int = 3,
+    progress_total: int = 13,
+    started_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Cold-boot pre-ATT MITM capture via auto-compiled libSimProxyHook.dylib + mitmdump."""
     t0 = time.time()
     mitmdump = find_mitmdump_bin()
     if not mitmdump:
+        _emit_progress(
+            progress_callback,
+            progress_step,
+            progress_total,
+            "Pre-ATT network probe: skipped — mitmproxy not installed (optional)",
+            started_at,
+        )
         return {
             "duration_sec": duration_sec,
             "network_coverage": "SKIPPED",
@@ -378,7 +555,21 @@ def run_mitm_privacy_probe(
             "elapsed_sec": round(time.time() - t0, 2),
         }
 
+    _emit_progress(
+        progress_callback,
+        progress_step,
+        progress_total,
+        "Preparing SimProxyHook dylib (compiling if not cached)...",
+        started_at,
+    )
     proxy_dylib = ensure_proxy_hook_dylib()
+    _emit_progress(
+        progress_callback,
+        progress_step,
+        progress_total,
+        f"Running pre-ATT network & cold-launch probe ({duration_sec}s capture)...",
+        started_at,
+    )
     port = find_free_port()
     run_id = uuid.uuid4().hex
     mitm_jsonl = artifact_dir / "mitm_flows.jsonl"
@@ -594,6 +785,10 @@ def capture_viewport_matrix(
     exe_name: str = "",
     explore_tabs: bool = True,
     explore_budget_sec: float = 35.0,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    progress_offset: int = 4,
+    progress_total: int = 13,
+    started_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Capture 3-device x Light/Dark x Default/200% matrix + optional Gate 3 shallow screen exploration."""
     t0 = time.time()
@@ -612,10 +807,34 @@ def capture_viewport_matrix(
         "ipad_light_default",
         "ipad_dark_a11y200",
     ]
+    viewport_labels = {
+        "iphone_small_light_default": (1, "iPhone Small (Light, Default)"),
+        "iphone_small_dark_default": (2, "iPhone Small (Dark, Default)"),
+        "iphone_small_light_a11y200": (3, "iPhone Small (Light, 200% Font)"),
+        "iphone_large_light_default": (4, "iPhone Large (Light, Default)"),
+        "ipad_light_default": (5, "iPad (Light, Default)"),
+        "ipad_dark_a11y200": (6, "iPad (Dark, 200% Font)"),
+    }
     launch_failures: List[str] = []
     viewport_liveness: Dict[str, bool] = {}
 
-    def capture_one(udid: str, appearance: str, content_size: str, key: str, settle_sec: float = 4.0, keep_running: bool = False):
+    def capture_one(
+        udid: str,
+        appearance: str,
+        content_size: str,
+        key: str,
+        settle_sec: float = 4.0,
+        keep_running: bool = False,
+        step_num: Optional[int] = None,
+    ):
+        vp_idx, vp_label = viewport_labels.get(key, (1, key))
+        _emit_progress(
+            progress_callback,
+            step_num if step_num is not None else (progress_offset + vp_idx - 1),
+            progress_total,
+            f"Capturing viewport {vp_idx}/6: {vp_label}...",
+            started_at,
+        )
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=15)
         run_cmd(["xcrun", "simctl", "ui", udid, "appearance", appearance], timeout=15)
         run_cmd(["xcrun", "simctl", "ui", udid, "content_size", content_size], timeout=15)
@@ -643,16 +862,32 @@ def capture_viewport_matrix(
     # 1) Small iPhone (iPhone SE 3rd gen)
     d_small = devices["iphone_small"]
     device_names["iphone_small"] = d_small["name"]
+    explore_shift = 1 if explore_tabs else 0
     try:
         ensure_booted(d_small["udid"])
         ins_s = run_cmd(["xcrun", "simctl", "install", d_small["udid"], str(app_bundle)], timeout=60)
         if ins_s.returncode != 0:
             launch_failures.append(f"iphone_small: install_failed ({ins_s.stderr.strip()[:120]})")
         else:
-            capture_one(d_small["udid"], "light", "large", "iphone_small_light_default", settle_sec=4.5, keep_running=False)
+            capture_one(
+                d_small["udid"],
+                "light",
+                "large",
+                "iphone_small_light_default",
+                settle_sec=4.5,
+                keep_running=False,
+                step_num=progress_offset,
+            )
 
             # Gate 3: Shallow TabBar / SegmentedControl exploration (safe read-only, monotonic deadline <=35s)
             if explore_tabs and "iphone_small_light_default" in screenshots:
+                _emit_progress(
+                    progress_callback,
+                    progress_offset + 1,
+                    progress_total,
+                    f"Exploring additional tabs & settings on {d_small['name']} (<={int(explore_budget_sec)}s)...",
+                    started_at,
+                )
                 exploration_result = explore_additional_screens(
                     udid=d_small["udid"],
                     bundle_id=bundle_id,
@@ -663,8 +898,22 @@ def capture_viewport_matrix(
                     max_duration_sec=explore_budget_sec,
                 )
 
-            capture_one(d_small["udid"], "dark", "large", "iphone_small_dark_default", settle_sec=3.5)
-            capture_one(d_small["udid"], "light", "accessibility-extra-extra-extra-large", "iphone_small_light_a11y200", settle_sec=3.5)
+            capture_one(
+                d_small["udid"],
+                "dark",
+                "large",
+                "iphone_small_dark_default",
+                settle_sec=3.5,
+                step_num=progress_offset + 1 + explore_shift,
+            )
+            capture_one(
+                d_small["udid"],
+                "light",
+                "accessibility-extra-extra-extra-large",
+                "iphone_small_light_a11y200",
+                settle_sec=3.5,
+                step_num=progress_offset + 2 + explore_shift,
+            )
             run_cmd(["xcrun", "simctl", "ui", d_small["udid"], "content_size", "large"], timeout=10)
     finally:
         shutdown_device(d_small["udid"])
@@ -678,7 +927,14 @@ def capture_viewport_matrix(
         if ins_l.returncode != 0:
             launch_failures.append(f"iphone_large: install_failed ({ins_l.stderr.strip()[:120]})")
         else:
-            capture_one(d_large["udid"], "light", "large", "iphone_large_light_default", settle_sec=4.5)
+            capture_one(
+                d_large["udid"],
+                "light",
+                "large",
+                "iphone_large_light_default",
+                settle_sec=4.5,
+                step_num=progress_offset + 3 + explore_shift,
+            )
     finally:
         shutdown_device(d_large["udid"])
 
@@ -691,8 +947,22 @@ def capture_viewport_matrix(
         if ins_p.returncode != 0:
             launch_failures.append(f"ipad: install_failed ({ins_p.stderr.strip()[:120]})")
         else:
-            capture_one(d_ipad["udid"], "light", "large", "ipad_light_default", settle_sec=4.5)
-            capture_one(d_ipad["udid"], "dark", "accessibility-extra-extra-extra-large", "ipad_dark_a11y200", settle_sec=3.5)
+            capture_one(
+                d_ipad["udid"],
+                "light",
+                "large",
+                "ipad_light_default",
+                settle_sec=4.5,
+                step_num=progress_offset + 4 + explore_shift,
+            )
+            capture_one(
+                d_ipad["udid"],
+                "dark",
+                "accessibility-extra-extra-extra-large",
+                "ipad_dark_a11y200",
+                settle_sec=3.5,
+                step_num=progress_offset + 5 + explore_shift,
+            )
             run_cmd(["xcrun", "simctl", "ui", d_ipad["udid"], "content_size", "large"], timeout=10)
     finally:
         shutdown_device(d_ipad["udid"])
@@ -733,6 +1003,16 @@ def submit_to_verdict_api(
 
     Automatically retries with `fallback_api_key` if the primary key hits a `402` or `429` quota error.
     """
+    issuer_origin = normalize_issuer_origin(api_url)
+    # Guard official hosted origin before reading/uploading artifacts when unauthenticated
+    if not api_key and not fallback_api_key and issuer_origin == normalize_issuer_origin(DEFAULT_REVIEWGATE_API_URL):
+        raise BillingApiError(
+            safe_error_message("unauthorized"),
+            status_code=401,
+            error_code="unauthorized",
+            detail={"error": "unauthorized"},
+        )
+
     contact_sheet_path = report.get("visual_matrix", {}).get("contact_sheet")
     contact_sheet_b64 = None
     if contact_sheet_path and Path(contact_sheet_path).exists():
@@ -765,7 +1045,6 @@ def submit_to_verdict_api(
         "provider_override": provider_override,
     }
 
-    issuer_origin = normalize_issuer_origin(api_url)
     endpoint = f"{issuer_origin}/v1/verdict"
 
     def _post_with_key(client: httpx.Client, key: Optional[str]) -> httpx.Response:
@@ -790,6 +1069,7 @@ def submit_to_verdict_api(
 
     # H3: Disable automatic redirects so X-API-Key can NEVER be forwarded to a different origin!
     with httpx.Client(timeout=timeout_sec, follow_redirects=False) as client:
+        used_key = api_key
         resp = _post_with_key(client, api_key)
         if 300 <= resp.status_code < 400:
             raise BillingApiError(
@@ -808,6 +1088,7 @@ def submit_to_verdict_api(
                 except Exception:
                     pass
             if fallback_api_key and fallback_api_key != api_key:
+                used_key = fallback_api_key
                 resp = _post_with_key(client, fallback_api_key)
                 if 300 <= resp.status_code < 400:
                     raise BillingApiError(
@@ -843,6 +1124,9 @@ def submit_to_verdict_api(
             is_quota = resp.status_code == 402 or err_code == "quota_exceeded"
             msg = f"{base_msg} {AGENT_UPGRADE_HINT}" if is_quota else base_msg
             detail_payload: Dict[str, Any] = {"error": err_code}
+            safe_quota = extract_sanitized_quota(body)
+            if safe_quota is not None:
+                detail_payload["quota"] = safe_quota
             if is_quota:
                 detail_payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
             raise BillingApiError(
@@ -862,13 +1146,21 @@ def submit_to_verdict_api(
                 error_code="malformed_upstream_response",
             ) from exc
         try:
-            return validate_verdict_payload(raw_verdict, require_provider=True)
+            validated = validate_verdict_payload(raw_verdict, require_provider=True)
         except ValueError as exc:
             raise BillingApiError(
                 safe_error_message("malformed_upstream_response"),
                 status_code=resp.status_code,
                 error_code="malformed_upstream_response",
             ) from exc
+        if used_key:
+            safe_q = extract_sanitized_quota(validated)
+            if safe_q is not None:
+                try:
+                    update_vault_key_quota_hint(used_key, issuer_origin, int(safe_q["remaining"]))
+                except Exception:
+                    pass
+        return validated
 
 
 def _cloud_error_from(exc: Exception) -> BillingApiError:
@@ -892,22 +1184,46 @@ def run_bundle_audit(
     api_key: Optional[str] = None,
     fallback_api_key: Optional[str] = None,
     provider_override: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Run full local ReviewGate collector pipeline against a pre-built `.app` bundle."""
     total_t0 = time.time()
+    explore_step = 1 if explore_tabs else 0
+    save_step = 10 + explore_step
+    cloud_step = save_step + 1
+    total_steps = cloud_step if api_url else save_step
     # Fail fast with structured EnvironmentSetupError on non-macOS or missing Xcode
-    detect_developer_dir()
+    dev_dir = detect_developer_dir()
     app_bundle = Path(app_bundle).expanduser().resolve()
     bundle_id, exe_name, display_name = validate_app_bundle(app_bundle)
     resolved_name = app_name or display_name or app_bundle.stem
 
     # Verify iOS Simulator runtime & all 3 required form-factor devices before creating artifacts
     devices = select_simulator_devices()
+    dev_names = ", ".join(
+        str((devices.get(slot) or {}).get("name") or slot)
+        for slot in ("iphone_small", "iphone_large", "ipad")
+    )
+    _emit_progress(
+        progress_callback,
+        1,
+        total_steps,
+        f"Validated {app_bundle.name} ({bundle_id}) | Xcode: {dev_dir} | Simulators: {dev_names} "
+        "(temporary appearance/app launch probes will run on these simulators)",
+        total_t0,
+    )
 
     artifact_dir = Path(output_dir or (Path.cwd() / "artifacts_out" / resolved_name)).resolve()
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Static bundle audit
+    _emit_progress(
+        progress_callback,
+        2,
+        total_steps,
+        "Running static Info.plist, PrivacyInfo.xcprivacy & Mach-O analysis...",
+        total_t0,
+    )
     static_report = run_static_bundle_audit(app_bundle, repo_root)
 
     # 2) Run pre-ATT MITM + crash check on small iPhone
@@ -935,6 +1251,10 @@ def run_bundle_audit(
             static_report=static_report,
             artifact_dir=artifact_dir,
             duration_sec=mitm_seconds,
+            progress_callback=progress_callback,
+            progress_step=3,
+            progress_total=total_steps,
+            started_at=total_t0,
         )
         crash_reports = collect_crash_reports(exe_name, probe_start_ts)
         sim_errors = collect_sim_error_logs(small_udid, exe_name)
@@ -957,6 +1277,10 @@ def run_bundle_audit(
         artifact_dir=artifact_dir,
         exe_name=exe_name,
         explore_tabs=explore_tabs,
+        progress_callback=progress_callback,
+        progress_offset=4,
+        progress_total=total_steps,
+        started_at=total_t0,
     )
 
     full_report: Dict[str, Any] = {
@@ -977,8 +1301,22 @@ def run_bundle_audit(
 
     report_path = artifact_dir / "report.json"
     report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
+    _emit_progress(
+        progress_callback,
+        save_step,
+        total_steps,
+        f"Saved local report & contact_sheet.png -> {artifact_dir}",
+        total_t0,
+    )
 
     if api_url:
+        _emit_progress(
+            progress_callback,
+            cloud_step,
+            total_steps,
+            "Submitting contact sheet for Cloud Verdict...",
+            total_t0,
+        )
         try:
             full_report["verdict"] = submit_to_verdict_api(
                 api_url=api_url,
@@ -996,3 +1334,6 @@ def run_bundle_audit(
         report_path.write_text(json.dumps(full_report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return full_report
+
+
+run_simulator_audit = run_bundle_audit

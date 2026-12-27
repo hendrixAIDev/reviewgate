@@ -82,6 +82,28 @@ def validate_verdict_payload(data: Any, *, require_provider: bool = True) -> Dic
     return data
 
 
+_IPAD_VIEWPORT_KEYS = ("ipad_light_default", "ipad_dark_a11y200")
+
+
+def is_paired_blank_ipad(per_shot: Dict[str, Any]) -> bool:
+    """Return True when both iPad captures are blank/near-solid, >=2 iPhones rendered non-blank, and no iPad letterbox applies."""
+    if not isinstance(per_shot, dict):
+        return False
+    ipad_entries = [per_shot.get(k) for k in _IPAD_VIEWPORT_KEYS]
+    if not all(isinstance(e, dict) and e.get("blank_or_solid") is True for e in ipad_entries):
+        return False
+    for e in ipad_entries:
+        lb = e.get("ipad_letterbox")
+        if isinstance(lb, dict) and lb.get("is_letterboxed") is True:
+            return False
+    healthy_iphones = [
+        k
+        for k, v in per_shot.items()
+        if str(k).startswith("iphone_") and isinstance(v, dict) and v.get("blank_or_solid") is False
+    ]
+    return len(healthy_iphones) >= 2
+
+
 def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
@@ -117,10 +139,20 @@ def summarize_local_result(report: Dict[str, Any]) -> Dict[str, Any]:
 
     per_shot = heuristics.get("per_screenshot") or {}
     blank = [key for key, shot in per_shot.items() if isinstance(shot, dict) and shot.get("blank_or_solid")]
+    paired_blank_ipad = len(blank) < _BLANK_SCREENS_FOR_BLOCKER and is_paired_blank_ipad(per_shot)
     if len(blank) >= _BLANK_SCREENS_FOR_BLOCKER:
         blockers.append(f"REJECTION_RISK (2.1): {len(blank)} of {len(per_shot)} screens are blank ({', '.join(blank)}).")
+    elif paired_blank_ipad:
+        blockers.append(
+            "REJECTION_RISK (2.1 / 4.0): Both iPad screens (ipad_light_default, ipad_dark_a11y200) rendered blank while "
+            "iPhone screens rendered normally — likely an empty NavigationSplitView / NavigationView detail pane on iPad."
+        )
     for finding in heuristics.get("heuristic_findings") or []:
-        already_counted = len(blank) >= _BLANK_SCREENS_FOR_BLOCKER and "Blank or near-solid" in str(finding)
+        already_counted = (len(blank) >= _BLANK_SCREENS_FOR_BLOCKER and "Blank or near-solid" in str(finding)) or (
+            paired_blank_ipad
+            and "Blank or near-solid" in str(finding)
+            and any(f"[{k}]" in str(finding) for k in _IPAD_VIEWPORT_KEYS)
+        )
         if not already_counted:
             warnings.append(str(finding))
 
@@ -142,17 +174,21 @@ def summarize_local_result(report: Dict[str, Any]) -> Dict[str, Any]:
         ]
         incomplete.append("Screens: " + ("; ".join(dict.fromkeys(problems)) or "some screens weren't captured") + ".")
 
-    warning_count = len(warnings) + len(skipped)
-
     if blockers:
         status = "REJECTION_RISK"
         headline = f"FAIL: {_plural(len(blockers), 'problem')} to fix before you submit."
     elif incomplete:
         status = "INCOMPLETE_AUDIT"
         headline = "INCOMPLETE: some checks didn't finish, so this isn't a pass yet."
-    elif warning_count:
+    elif warnings:
         status = "QUALITY_WARNING"
-        headline = f"PASS WITH WARNINGS: no blockers found, {_plural(warning_count, 'thing')} to look at."
+        headline = f"PASS WITH WARNINGS: no blockers found, {_plural(len(warnings), 'thing')} to look at."
+    elif skipped:
+        status = "PASS"
+        headline = (
+            f"PASS: no blockers found ({_plural(len(skipped), 'optional check')} skipped — "
+            "install mitmproxy for pre-ATT network capture)."
+        )
     else:
         status = "PASS"
         headline = "PASS: no blockers found."
