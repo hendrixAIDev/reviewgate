@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reviewgate-ios-mcp"
-version = "0.3.1"
+version = "0.3.2"
 description = "Unified Apple Release & Rejection Gate CLI + MCP Server (iOS Simulator, macOS Notarization & Rejection Rescue)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -22,6 +22,7 @@ Repository = "https://github.com/hendrixAIDev/reviewgate"
 
 [project.scripts]
 reviewgate = "reviewgate_collector.cli:main"
+reviewgate-ios-mcp = "reviewgate_collector.cli:mcp_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["reviewgate_collector"]

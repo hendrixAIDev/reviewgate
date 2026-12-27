@@ -142,7 +142,16 @@ SAFE_ERROR_MESSAGES: Dict[str, str] = {
     "billing_not_configured": "Stripe billing is not configured on this server.",
     "billing_storage_error": "Temporary billing storage error; retry shortly.",
     "rate_limit_exceeded": "Too many billing requests from this IP; retry after the backoff interval.",
-    "trial_key_already_issued": "A free trial key has already been issued for this IP.",
+    "trial_key_already_issued": (
+        "A free trial key has already been issued for this IP. "
+        "If you already generated a key in your browser or another terminal, export REVIEWGATE_API_KEY=<your-key>, "
+        "use '--local-only' for free local scans, or upgrade with 'reviewgate billing checkout'."
+    ),
+    "trial_exhausted": (
+        "Your 3 free trial runs have been used (0 of 3 remaining). "
+        "Local checks remain free with '--local-only', or upgrade with "
+        "'reviewgate billing checkout --plan single_run' ($3.90) / '--plan indie_pro' ($29/mo)."
+    ),
     "invalid_redemption_credentials": "Invalid session or redemption credentials.",
     "checkout_session_expired": "This Stripe Checkout session has expired.",
     "redemption_window_expired": "The redemption window for this checkout session has expired.",
@@ -177,7 +186,7 @@ SAFE_ERROR_MESSAGES: Dict[str, str] = {
 }
 
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9])(?:sk|rk|pk|whsec|rg)_[A-Za-z0-9_-]{4,}\b|Bearer\s+[A-Za-z0-9._~+/=-]{6,})",
+    r"(?:(?<![A-Za-z0-9])(?:(?:sk|rk|pk|whsec)_[A-Za-z0-9_-]{4,}|rg_(?:(?:trial|live|paid|test|pro|payg|sbx|sandbox|single)_[A-Za-z0-9_-]{10,}|[A-Za-z0-9]{24,}))\b|Bearer\s+[A-Za-z0-9._~+/=-]{6,})",
     re.IGNORECASE,
 )
 _MASKED_KEY_PREVIEW_RE = re.compile(
@@ -1312,6 +1321,35 @@ def mark_vault_key_exhausted(
     return changed
 
 
+def update_vault_key_quota_hint(
+    api_key: str,
+    issuer_origin: str,
+    quota_remaining: int,
+    *,
+    credentials_path: Optional[Path | str] = None,
+) -> bool:
+    """Update cached `quota_remaining_hint` after a 200 OK cloud run (never alters exhaustion state)."""
+    clean_key = (api_key or "").strip()
+    if not clean_key or type(quota_remaining) is not int or quota_remaining < 0:
+        return False
+    norm_origin = normalize_issuer_origin(issuer_origin)
+    cred_path = resolve_credentials_path(credentials_path)
+    if not os.path.lexists(cred_path):
+        return False
+    key_id = _key_id_for_secret(clean_key)
+    changed = False
+    with _vault_lock(cred_path) as (dir_fd, cred_name):
+        vault = _read_vault_unlocked(dir_fd, cred_name)
+        for rec in vault.get("keys") or []:
+            if rec.get("key_id") == key_id and rec.get("issuer_origin") == norm_origin:
+                if rec.get("quota_remaining_hint") != quota_remaining:
+                    rec["quota_remaining_hint"] = quota_remaining
+                    changed = True
+        if changed:
+            _write_vault_unlocked(dir_fd, cred_name, vault)
+    return changed
+
+
 def clear_vault_key_exhaustion(
     api_key: str,
     issuer_origin: str,
@@ -1350,6 +1388,89 @@ def clear_vault_key_exhaustion(
     return changed
 
 
+def _is_trial_record(rec: Dict[str, Any]) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    tier = str(rec.get("tier") or "").strip().lower()
+    plan = str(rec.get("plan") or "").strip().lower()
+    return tier == "trial" or plan == "trial" or is_trial_api_key(rec.get("api_key"))
+
+
+def summarize_vault_trial_state(
+    vault: Dict[str, Any],
+    issuer_origin: str,
+    *,
+    has_active_key: Optional[bool] = None,
+    now_sec: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Derive trial_available vs trial_exhausted cleanly from stored vault records for issuer_origin."""
+    norm_origin = normalize_issuer_origin(issuer_origin)
+    now = int(time.time()) if now_sec is None else int(now_sec)
+    active_keys = _select_ordered_keys(vault, norm_origin, mode="live", include_exhausted=False, now_sec=now)
+    all_keys = _select_ordered_keys(vault, norm_origin, mode="live", include_exhausted=True, now_sec=now)
+
+    active_trial_keys = [k for k in active_keys if _is_trial_record(k)]
+    exhausted_trial_keys = [
+        k for k in all_keys if _is_trial_record(k) and _is_key_currently_exhausted(k, now)
+    ]
+
+    effective_active = bool(active_keys) if has_active_key is None else bool(has_active_key)
+    trial_exhausted = (not effective_active) and bool(exhausted_trial_keys)
+    trial_available = (not effective_active) and (not bool(exhausted_trial_keys))
+    exhausted_preview = mask_api_key(exhausted_trial_keys[0].get("api_key")) if exhausted_trial_keys else None
+
+    return {
+        "trial_available": trial_available,
+        "trial_exhausted": trial_exhausted,
+        "active_trial_keys": active_trial_keys,
+        "exhausted_trial_keys": exhausted_trial_keys,
+        "exhausted_trial_key_preview": exhausted_preview,
+    }
+
+
+def extract_sanitized_quota(body: Any) -> Optional[Dict[str, Any]]:
+    """Extract and allowlist quota info from either top-level `quota` or `detail.quota` (e.g. HTTP 200 or 402)."""
+    if not isinstance(body, dict):
+        return None
+    raw_quota = body.get("quota")
+    if not isinstance(raw_quota, dict):
+        detail = body.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("quota"), dict):
+            raw_quota = detail["quota"]
+    if not isinstance(raw_quota, dict):
+        return None
+    return _allowlist_quota_payload(raw_quota)
+
+
+def format_quota_summary(quota: Any) -> Optional[str]:
+    """Format a concise human-friendly Cloud Credits summary line from a sanitized quota payload."""
+    safe = _allowlist_quota_payload(quota) if isinstance(quota, dict) else None
+    if not safe:
+        return None
+    remaining = safe["remaining"]
+    limit = safe["free_quota_limit"]
+    tier = safe["api_key_tier"]
+    if tier == "trial":
+        if limit <= 0:
+            limit = 3
+        if remaining <= 0:
+            return (
+                f"0 of {limit} free trial runs remaining — upgrade anytime with "
+                "`reviewgate billing checkout --plan single_run` ($3.90) or `--plan indie_pro` ($29/mo)"
+            )
+        noun = "run" if limit == 1 else "runs"
+        return f"{remaining} of {limit} free trial {noun} remaining"
+    if limit > 0:
+        if remaining <= 0:
+            return (
+                f"0 of {limit} {tier} runs remaining — upgrade or top up with "
+                "`reviewgate billing checkout`"
+            )
+        noun = "run" if limit == 1 else "runs"
+        return f"{remaining} of {limit} {tier} {noun} remaining"
+    return f"{remaining} {tier} run(s) remaining"
+
+
 def claim_trial_key(
     owner: str = "mcp-agent",
     api_url: Optional[str] = None,
@@ -1360,7 +1481,10 @@ def claim_trial_key(
 ) -> Dict[str, Any]:
     """Claim a 3-run free trial key via `POST /v1/trial-keys` and store it in the local vault.
 
-    Never overwrites an active paid live key for the same issuer unless `force=True`.
+    Checks local vault first (unless `force=True`):
+      - Preserves an active paid live key (`existing_paid_key_preserved`).
+      - Returns idempotently if an active trial key is already stored (`existing_trial_key_active`).
+      - Fails fast without hitting the server if the local trial key is already exhausted (`trial_exhausted`).
     Never returns raw API keys or reflected upstream text.
     """
     cred_path = resolve_credentials_path(credentials_path)
@@ -1379,6 +1503,54 @@ def claim_trial_key(
                 "api_url": target_origin,
                 "message": "An active paid key is already stored in ~/.reviewgate/credentials.json; keeping it intact.",
             }
+        if not force:
+            trial_state = summarize_vault_trial_state(vault, target_origin, has_active_key=bool(live_keys))
+            active_trials = [
+                k
+                for k in trial_state["active_trial_keys"]
+                if k.get("quota_remaining_hint") is None or int(k.get("quota_remaining_hint") or 0) > 0
+            ]
+            if active_trials:
+                top_trial = active_trials[0]
+                preview = mask_api_key(top_trial.get("api_key")) or "rg_trial_****"
+                rem_hint = top_trial.get("quota_remaining_hint")
+                rem_desc = f"{rem_hint}/3 runs remaining" if isinstance(rem_hint, int) else "active"
+                return {
+                    "status": "existing_trial_key_active",
+                    "stored": False,
+                    "tier": "trial",
+                    "key_preview": preview,
+                    "quota_limit": 3,
+                    "quota_remaining": rem_hint if isinstance(rem_hint, int) else 3,
+                    "api_url": target_origin,
+                    "credentials_path": str(cred_path),
+                    "message": (
+                        f"You already have an active free trial key ({preview}) configured ({rem_desc}). "
+                        "Run `reviewgate check <App.app>` to use it."
+                    ),
+                }
+            if trial_state["trial_exhausted"] or (
+                trial_state["active_trial_keys"]
+                and all(k.get("quota_remaining_hint") == 0 for k in trial_state["active_trial_keys"])
+            ):
+                ex_preview = trial_state["exhausted_trial_key_preview"] or (
+                    mask_api_key(trial_state["active_trial_keys"][0].get("api_key"))
+                    if trial_state["active_trial_keys"]
+                    else None
+                )
+                return {
+                    "status": "trial_exhausted",
+                    "stored": False,
+                    "error": "trial_exhausted",
+                    "tier": "trial",
+                    "key_preview": ex_preview,
+                    "quota_limit": 3,
+                    "quota_remaining": 0,
+                    "api_url": target_origin,
+                    "credentials_path": str(cred_path),
+                    "message": safe_error_message("trial_exhausted"),
+                    "agent_upgrade_hint": AGENT_UPGRADE_HINT,
+                }
 
     status, resp_headers, data = _http_json(
         "POST",
@@ -1387,8 +1559,16 @@ def claim_trial_key(
         timeout=timeout,
     )
 
-    if status == 429:
+    if status in (409, 429):
         code = _extract_error_code(data, status)
+        if code == "rate_limit_exceeded":
+            return {
+                "status": "rate_limited",
+                "stored": False,
+                "error": "rate_limit_exceeded",
+                "message": safe_error_message("rate_limit_exceeded"),
+                "retry_after_seconds": _parse_retry_after(resp_headers),
+            }
         return {
             "status": "trial_already_issued",
             "stored": False,
@@ -2173,7 +2353,12 @@ def resolve_api_key_for_verdict(
     - Prefers active paid live vault keys over an `rg_trial_*` env var; provides FIFO next-key fallback on `402`.
     """
     if include_cloud_verdict is False:
-        return None, None, None, {"mode": "local_only", "auto_redeemed": False}
+        return None, None, None, {
+            "mode": "local_only",
+            "auto_redeemed": False,
+            "trial_available": False,
+            "trial_exhausted": False,
+        }
 
     cred_path = resolve_credentials_path(credentials_path)
     _validate_ancestors(cred_path.parent)
@@ -2265,13 +2450,18 @@ def resolve_api_key_for_verdict(
     elif primary_key or include_cloud_verdict is True:
         effective_url = target_origin
 
+    trial_state = summarize_vault_trial_state(vault, target_origin, has_active_key=bool(primary_key))
     meta: Dict[str, Any] = {
         "mode": "cloud" if effective_url else "local_only",
         "key_source": source,
         "key_preview": mask_api_key(primary_key),
         "issuer_origin": effective_url,
         "auto_redeemed": bool(auto_redeemed_info),
+        "trial_available": trial_state["trial_available"],
+        "trial_exhausted": trial_state["trial_exhausted"],
     }
+    if trial_state["trial_exhausted"] and trial_state["exhausted_trial_key_preview"]:
+        meta["exhausted_trial_key_preview"] = trial_state["exhausted_trial_key_preview"]
     if auto_redeemed_info:
         meta["auto_redeemed_checkout"] = {
             "session_id": auto_redeemed_info.get("session_id"),
@@ -2405,11 +2595,18 @@ def get_billing_status(
         for k in vault.get("legacy_unbound_keys") or []
     ]
 
+    trial_state = summarize_vault_trial_state(vault, target_origin, has_active_key=bool(primary_key), now_sec=now_sec)
+    trial_exhausted = trial_state["trial_exhausted"]
+    trial_available = trial_state["trial_available"]
+
     result: Dict[str, Any] = {
+        "status": "active" if primary_key else ("trial_exhausted" if trial_exhausted else "not_configured"),
         "configured": bool(primary_key),
         "key_source": meta.get("key_source", "none"),
         "tier": vault.get("tier") if meta.get("key_source") in ("vault", "vault_paid_over_env_trial") else None,
         "key_preview": mask_api_key(primary_key),
+        "trial_available": trial_available,
+        "trial_exhausted": trial_exhausted,
         "api_url": target_origin,
         "credentials_path": str(cred_path),
         "stored_keys_count": len(stored_keys_summary),
@@ -2419,6 +2616,12 @@ def get_billing_status(
         "pending_checkouts": pending_summary,
         "auto_redeemed": meta.get("auto_redeemed", False),
     }
+    if trial_exhausted:
+        result["quota_remaining"] = 0
+        result["quota_limit"] = 3
+        if trial_state["exhausted_trial_key_preview"]:
+            result["exhausted_trial_key_preview"] = trial_state["exhausted_trial_key_preview"]
+        result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
     if reveal_key and primary_key:
         result["api_key"] = primary_key
 
@@ -2434,6 +2637,7 @@ def get_billing_status(
                 safe_quota = _allowlist_quota_payload(q_data)
                 if safe_quota is not None:
                     result["quota"] = safe_quota
+                    result["quota_remaining"] = safe_quota["remaining"]
                     if safe_quota.get("api_key_tier") and safe_quota["api_key_tier"] != "unknown":
                         result["tier"] = safe_quota["api_key_tier"]
                     if safe_quota["remaining"] > 0:
@@ -2444,6 +2648,11 @@ def get_billing_status(
                             current_period_end=safe_quota["current_period_end"],
                             credentials_path=cred_path,
                         )
+                    elif safe_quota["api_key_tier"] == "trial":
+                        result["status"] = "trial_exhausted"
+                        result["trial_exhausted"] = True
+                        result["trial_available"] = False
+                        result["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
             else:
                 code = _extract_error_code(q_data, q_status)
                 result["quota_error"] = {

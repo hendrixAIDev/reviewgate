@@ -1585,29 +1585,37 @@ def _discover_nested_targets(app_root: Path) -> Tuple[List[Path], List[Path], bo
     return macho_files, helper_bundles, truncated
 
 
-def _framework_recipe_for_issue(issue_code: str, framework: str) -> str:
+def _framework_recipe_for_issue(
+    issue_code: str,
+    framework: str,
+    *,
+    distribution_channel: str = "developer_id",
+) -> str:
     """Return curated framework-specific fix instructions for common macOS notarization failures."""
+    signing_identity = (
+        "Apple Distribution: ..." if distribution_channel == "mac_app_store" else "Developer ID Application: ..."
+    )
     if issue_code in ("unsigned_nested_binary", "invalid_signature", "notary_unsigned"):
         if framework == "electron":
             return (
                 "In electron-builder.yml enable `mac.hardenedRuntime: true`, `mac.gatekeeperAssess: false`, "
                 "`mac.entitlements` + `mac.entitlementsInherit`, and ensure `asarUnpack` native `.node` addons "
-                "are signed inside-out before signing the outer `.app`."
+                f"are signed inside-out with `{signing_identity}` before signing the outer `.app`."
             )
         if framework == "tauri":
             return (
-                "In tauri.conf.json set `bundle.macOS.signingIdentity` to your Developer ID Application identity "
+                f"In tauri.conf.json set `bundle.macOS.signingIdentity` to your `{signing_identity}` identity "
                 "and configure `bundle.macOS.entitlements` so Tauri signs all sidecars and dylibs inside-out."
             )
         if framework == "pyinstaller":
             return (
                 "Sign every `.so` and `.dylib` inside `Contents/MacOS/_internal` and `Contents/Frameworks` first "
-                "with `codesign --force --options runtime --timestamp --sign \"Developer ID Application: ...\"`, "
+                f"with `codesign --force --options runtime --timestamp --sign \"{signing_identity}\"`, "
                 "then sign the outer `.app` last (never rely on `--deep`)."
             )
         return (
             "Sign nested `.dylib`/`.so`/`.node` binaries and helper `.app`/`.xpc` bundles inside-out first with "
-            "`codesign --force --options runtime --timestamp --sign \"Developer ID Application: ...\"`, then sign the main `.app` last."
+            f"`codesign --force --options runtime --timestamp --sign \"{signing_identity}\"`, then sign the main `.app` last."
         )
 
     if issue_code in ("missing_hardened_runtime", "notary_hardened_runtime"):
@@ -1868,6 +1876,20 @@ def _audit_app_bundle(
     _validate_bundle_tree_safety(app_root)
     contents = app_root / "Contents"
     if not contents.is_dir():
+        root_plist_path = app_root / "Info.plist"
+        if root_plist_path.is_file() and not os.path.islink(root_plist_path):
+            try:
+                root_plist = plistlib.loads(root_plist_path.read_bytes())
+            except Exception:
+                root_plist = {}
+            if isinstance(root_plist, dict):
+                sup = [str(p).strip().lower() for p in (root_plist.get("CFBundleSupportedPlatforms") or []) if isinstance(p, str)]
+                if root_plist.get("LSRequiresIPhoneOS") is True or any(p in ("iphoneos", "iphonesimulator") for p in sup):
+                    raise MacOSBundleSecurityError(
+                        "ios_bundle_not_macos",
+                        f"{app_root.name} is an iOS app bundle (not a macOS bundle with Contents/). "
+                        f"Run `reviewgate check \"{app_root}\"` for iOS Simulator audits instead.",
+                    )
         raise MacOSBundleSecurityError(
             "invalid_macos_app_bundle",
             "Target .app directory is missing a macOS Contents/ directory.",
@@ -2138,7 +2160,11 @@ def _audit_app_bundle(
                 "affected_paths": unsigned_binaries[:25],
                 "title": f"Unsigned Binary or Nested Addon Detected ({len(unsigned_binaries)})",
                 "summary": f"Found {len(unsigned_binaries)} unsigned binary/helper item(s): {', '.join(unsigned_binaries[:5])}.",
-                "fix_recipe": _framework_recipe_for_issue("unsigned_nested_binary", framework),
+                "fix_recipe": _framework_recipe_for_issue(
+                    "unsigned_nested_binary",
+                    framework,
+                    distribution_channel=distribution_channel,
+                ),
             }
         )
     if invalid_sig_binaries:
@@ -2150,7 +2176,11 @@ def _audit_app_bundle(
                 "affected_paths": invalid_sig_binaries[:25],
                 "title": f"Strict Code Signature Verification Failed ({len(invalid_sig_binaries)})",
                 "summary": f"`codesign --verify --strict` failed on: {', '.join(invalid_sig_binaries[:5])}.",
-                "fix_recipe": _framework_recipe_for_issue("invalid_signature", framework),
+                "fix_recipe": _framework_recipe_for_issue(
+                    "invalid_signature",
+                    framework,
+                    distribution_channel=distribution_channel,
+                ),
             }
         )
     if authority_mismatch_binaries:
@@ -2735,13 +2765,21 @@ def audit_macos_bundle(
         )
         eff_fallback = fallback_api_key or resolved_fallback
         if not primary_key or not effective_url:
-            report["cloud_status"] = "payment_required_or_trial_available"
-            report["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
-            report["upgrade_options"] = {
-                "free_trial": "Call claim_free_trial() to activate 3 free Cloud Verdict runs (no credit card required).",
-                "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
-                "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
-            }
+            if key_meta.get("trial_exhausted"):
+                report["cloud_status"] = "trial_exhausted"
+                report["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+                report["upgrade_options"] = {
+                    "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
+                    "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
+                }
+            else:
+                report["cloud_status"] = "payment_required_or_trial_available"
+                report["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
+                report["upgrade_options"] = {
+                    "free_trial": "Call claim_free_trial() to activate 3 free Cloud Verdict runs (no credit card required).",
+                    "single_run": "Call create_payment_link(plan='single_run') ($3.90 one-time credit).",
+                    "indie_pro": "Call create_payment_link(plan='indie_pro') ($29/mo, 500 monthly runs).",
+                }
         else:
             from .rejection_rescue import submit_rescue_to_cloud
 
@@ -2778,6 +2816,8 @@ def audit_macos_bundle(
                     "status_code": exc.status_code,
                     "message": safe_error_message(exc.error_code, "Cloud macOS audit request failed."),
                 }
+                if isinstance(exc.detail, dict) and isinstance(exc.detail.get("quota"), dict):
+                    cloud_err["quota"] = exc.detail["quota"]
                 if is_quota:
                     cloud_err["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
                 report["cloud_error"] = cloud_err

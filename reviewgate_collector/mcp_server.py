@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import inspect
 import json
 from pathlib import Path
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 
 from pydantic import StrictBool, StrictInt, StrictStr, StringConstraints
 
@@ -13,6 +16,9 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
 
+from mcp.types import CallToolResult, TextContent
+
+from . import __version__
 from .billing_client import (
     AGENT_UPGRADE_HINT,
     BillingApiError,
@@ -44,13 +50,103 @@ from .rejection_rescue import (
 )
 from .simulator_runner import (
     UNEXPECTED_ERROR_HINT,
+    XCODEBUILD_SIM_RECIPE,
     AppBundleError,
     SimulatorRunError,
     run_bundle_audit,
     unexpected_error_message,
 )
 
-mcp = FastMCP("reviewgate-mcp")
+try:
+    mcp = FastMCP("reviewgate-mcp", version=__version__)
+except TypeError:
+    mcp = FastMCP("reviewgate-mcp")
+    for _srv_attr in ("_mcp_server", "_lowlevel_server"):
+        _inner = getattr(mcp, _srv_attr, None)
+        if _inner is not None and hasattr(_inner, "version"):
+            _inner.version = __version__
+
+
+class _McpErrorJson(str):
+    """String subclass carrying JSON error payloads that stay str for Python callers and emit isError=True over MCP."""
+
+
+_ACTIVE_MCP_PROGRESS_CB: contextvars.ContextVar[Optional[Callable[[int, int, str], None]]] = contextvars.ContextVar(
+    "reviewgate_mcp_progress_cb",
+    default=None,
+)
+
+
+def _make_error_tool_result(text: str) -> Any:
+    try:
+        return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+    except TypeError:
+        return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
+
+
+def _error_json(payload: Dict[str, Any]) -> str:
+    return _McpErrorJson(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _install_mcp_tool_bridge() -> None:
+    tm = getattr(mcp, "_tool_manager", None)
+    if tm is None or not hasattr(tm, "call_tool"):
+        return
+    orig_call = tm.call_tool
+
+    async def _bridged_call_tool(
+        name: str,
+        arguments: Dict[str, Any],
+        context: Any = None,
+        convert_result: bool = False,
+    ) -> Any:
+        token = None
+        if name == "live_simulator_audit" and context is not None and hasattr(context, "report_progress"):
+            try:
+                loop = asyncio.get_running_loop()
+
+                def _forward_progress(step: int, total: int, message: str) -> None:
+                    try:
+                        fut = asyncio.run_coroutine_threadsafe(
+                            context.report_progress(float(step), float(total), message),
+                            loop,
+                        )
+                        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                    except Exception:
+                        pass
+
+                token = _ACTIVE_MCP_PROGRESS_CB.set(_forward_progress)
+            except Exception:
+                token = None
+        try:
+            raw = await orig_call(name, arguments, context, convert_result=False)
+        finally:
+            if token is not None:
+                _ACTIVE_MCP_PROGRESS_CB.reset(token)
+
+        if isinstance(raw, _McpErrorJson):
+            return _make_error_tool_result(str(raw))
+        if convert_result:
+            tool = tm.get_tool(name) if hasattr(tm, "get_tool") else None
+            if tool is not None and hasattr(tool, "_convert_result"):
+                return tool._convert_result(raw)
+            return CallToolResult(content=[TextContent(type="text", text=str(raw))])
+        return raw
+
+    tm.call_tool = _bridged_call_tool
+
+
+_install_mcp_tool_bridge()
+
+
+def _rg_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Register tool with cleaned docstring indentation and without 2x structuredContent duplication."""
+    if fn.__doc__:
+        fn.__doc__ = inspect.cleandoc(fn.__doc__)
+    sig = inspect.signature(mcp.tool)
+    if "structured_output" in sig.parameters:
+        return mcp.tool(structured_output=False)(fn)
+    return mcp.tool()(fn)
 
 _VERDICT_ALLOWLIST_KEYS = (
     "verdict_id",
@@ -144,7 +240,7 @@ def _sanitize_verdict_for_mcp(verdict: Any, known_secrets: List[str]) -> Any:
     return filtered
 
 
-@mcp.tool()
+@_rg_tool
 def check_environment(create_missing_devices: StrictBool = False) -> str:
     """
     Inspect whether this machine is ready for ReviewGate live iOS Simulator and static Mach-O audits.
@@ -177,45 +273,89 @@ def check_environment(create_missing_devices: StrictBool = False) -> str:
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def static_manifest_audit(app_bundle_path: str, repo_path: Optional[str] = None) -> str:
     """
     Precision static audit of a pre-built `.app` bundle (and optional source repo):
     inspects PrivacyInfo.xcprivacy, Info.plist, Mach-O Required-Reason API symbols,
     tracking SDK fingerprints, StoreKit 2 / Paywall compliance, and private API refs.
+
+    Pass a pre-built `.app` bundle in `app_bundle_path` and (optionally) the Swift/ObjC
+    source repository in `repo_path`.
     """
     known_secrets = _known_secrets_for_redaction()
+    bundle = Path(app_bundle_path).expanduser()
+    if not bundle.exists():
+        return _error_json(
+            _redact_recursive(
+                {
+                    "status": "error",
+                    "error": "app_not_found",
+                    "message": f"There is no .app bundle at {bundle}.",
+                    "agent_hint": f"{XCODEBUILD_SIM_RECIPE}\nPass the built `.app` in `app_bundle_path` (and optional source directory in `repo_path`).",
+                },
+                known_secrets,
+            )
+        )
+    if bundle.suffix != ".app" or not bundle.is_dir():
+        return _error_json(
+            _redact_recursive(
+                {
+                    "status": "error",
+                    "error": "not_an_app",
+                    "message": f"static_manifest_audit requires a pre-built `.app` bundle, and {bundle} is not one.",
+                    "agent_hint": (
+                        f"{XCODEBUILD_SIM_RECIPE}\n"
+                        "Pass the built `.app` bundle in `app_bundle_path`, and pass the source repository separately in `repo_path`."
+                    ),
+                },
+                known_secrets,
+            )
+        )
+    if not (bundle / "Info.plist").is_file():
+        hint = (
+            f"For a macOS app bundle, call `macos_notarization_audit(bundle_path='{bundle}')` instead."
+            if (bundle / "Contents").is_dir()
+            else XCODEBUILD_SIM_RECIPE
+        )
+        return _error_json(
+            _redact_recursive(
+                {
+                    "status": "error",
+                    "error": "missing_info_plist",
+                    "message": f"{bundle} is missing Info.plist, so it is not a valid iOS `.app` bundle.",
+                    "agent_hint": hint,
+                },
+                known_secrets,
+            )
+        )
     try:
         res = run_static_bundle_audit(
-            app_bundle=Path(app_bundle_path),
+            app_bundle=bundle,
             repo_root=Path(repo_path) if repo_path else None,
         )
     except EnvironmentSetupError as exc:
-        return json.dumps(_redact_recursive(exc.to_mcp_payload(), known_secrets), indent=2, ensure_ascii=False)
+        return _error_json(_redact_recursive(exc.to_mcp_payload(), known_secrets))
     except OSError:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "static_audit_io_error",
                 "message": "Static bundle audit failed due to a filesystem or tool I/O error.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     except Exception:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "static_audit_failed",
                 "message": "Static bundle audit failed due to an unexpected error.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     return json.dumps(res, indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def live_simulator_audit(
     app_bundle_path: str,
     app_name: Optional[str] = None,
@@ -234,6 +374,11 @@ def live_simulator_audit(
       3) Optional shallow TabBar/Settings/Paywall exploration (<=35s)
       4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING + agent_fix_prompt.
 
+    Duration & timeout recovery:
+      - Typical runtime is 60–120s (boots 3 simulators, runs optional pre-ATT capture, captures 6 viewports, and runs optional Cloud Verdict).
+      - Progress updates are streamed via MCP progress notifications when supported by the client.
+      - If your MCP client times out before the response returns, call `get_saved_audit(app_name=..., output_dir=...)` FIRST before retrying so you don't duplicate work or spend a second credit.
+
     Environment readiness:
       - Call `check_environment()` first if unsure whether macOS, Xcode, and iOS Simulators are ready.
       - If prerequisites are missing, returns structured JSON with `status: "environment_not_ready"`,
@@ -247,8 +392,9 @@ def live_simulator_audit(
     Zero-copy-paste billing:
       - Automatically redeems any newly paid checkout from ~/.reviewgate/credentials.json before calling Cloud Verdict.
       - Set include_cloud_verdict=False to guarantee 100% local-only execution even if a key is stored.
-      - If Cloud Verdict returns 402 quota_exceeded, call create_payment_link(plan='single_run' or 'indie_pro'),
-        share the clickable Stripe/Apple Pay link in chat, and re-run live_simulator_audit once paid.
+      - If Cloud Verdict returns 402 quota_exceeded (or `get_billing_status()` shows `trial_exhausted: true`),
+        ask the user to choose `single_run` ($3.90) or `indie_pro` ($29/mo), then call
+        `create_payment_link(plan='single_run' or 'indie_pro')` and re-run `live_simulator_audit` once paid.
     """
     try:
         primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
@@ -288,24 +434,24 @@ def live_simulator_audit(
         )
 
     known_secrets = _known_secrets_for_redaction([api_key, primary_key, fallback_key])
+    progress_cb = _ACTIVE_MCP_PROGRESS_CB.get(None)
+    audit_kwargs: Dict[str, Any] = {
+        "app_bundle": Path(app_bundle_path),
+        "app_name": app_name,
+        "output_dir": Path(output_dir) if output_dir else None,
+        "repo_root": Path(repo_path) if repo_path else None,
+        "mitm_seconds": mitm_seconds,
+        "explore_tabs": explore_tabs,
+        "api_url": effective_api_url,
+        "api_key": primary_key,
+        "fallback_api_key": fallback_key,
+    }
+    if progress_cb is not None:
+        audit_kwargs["progress_callback"] = progress_cb
     try:
-        res = run_bundle_audit(
-            app_bundle=Path(app_bundle_path),
-            app_name=app_name,
-            output_dir=Path(output_dir) if output_dir else None,
-            repo_root=Path(repo_path) if repo_path else None,
-            mitm_seconds=mitm_seconds,
-            explore_tabs=explore_tabs,
-            api_url=effective_api_url,
-            api_key=primary_key,
-            fallback_api_key=fallback_key,
-        )
+        res = run_bundle_audit(**audit_kwargs)
     except EnvironmentSetupError as exc:
-        return json.dumps(
-            _redact_recursive(exc.to_mcp_payload(), known_secrets),
-            indent=2,
-            ensure_ascii=False,
-        )
+        return _error_json(_redact_recursive(exc.to_mcp_payload(), known_secrets))
     except BillingApiError as exc:
         payload: Dict[str, Any] = {
             "error": exc.error_code,
@@ -316,25 +462,25 @@ def live_simulator_audit(
             ),
             "billing_meta": key_meta,
         }
+        if isinstance(exc.detail, dict) and isinstance(exc.detail.get("quota"), dict):
+            payload["quota"] = exc.detail["quota"]
         if exc.status_code == 402 or exc.error_code == "quota_exceeded":
             payload["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
         if exc.local_report:
             payload["local_result"] = _redact_recursive(summarize_local_result(exc.local_report), known_secrets)
             payload["artifact_dir"] = exc.local_report["artifact_dir"]
             payload["contact_sheet"] = exc.local_report["visual_matrix"].get("contact_sheet")
-        return json.dumps(payload, indent=2, ensure_ascii=False)
+        return _error_json(payload)
     except (AppBundleError, SimulatorRunError) as exc:
-        return json.dumps(
+        return _error_json(
             _redact_recursive(
                 {"status": "error", "error": exc.code, "message": exc.message, "agent_hint": exc.hint},
                 known_secrets,
-            ),
-            indent=2,
-            ensure_ascii=False,
+            )
         )
 
     except Exception as exc:
-        return json.dumps(
+        return _error_json(
             _redact_recursive(
                 {
                     "status": "error",
@@ -343,9 +489,7 @@ def live_simulator_audit(
                     "agent_hint": UNEXPECTED_ERROR_HINT,
                 },
                 known_secrets,
-            ),
-            indent=2,
-            ensure_ascii=False,
+            )
         )
 
     try:
@@ -386,6 +530,10 @@ def live_simulator_audit(
         }
         if key_meta.get("auto_redeemed"):
             out["billing_auto_activated"] = key_meta.get("auto_redeemed_checkout")
+        if validated_verdict is None and key_meta.get("trial_exhausted"):
+            out["trial_exhausted"] = True
+            out["quota_remaining"] = 0
+            out["agent_upgrade_hint"] = AGENT_UPGRADE_HINT
         return json.dumps(out, indent=2, ensure_ascii=False)
     except Exception as exc:
         return json.dumps(
@@ -403,17 +551,42 @@ def live_simulator_audit(
         )
 
 
-@mcp.tool()
+@_rg_tool
 def get_saved_audit(app_name: str, output_dir: Optional[str] = None) -> str:
-    """Return the saved JSON audit report for a previously audited app."""
-    base = Path(output_dir) if output_dir else (Path.cwd() / "artifacts_out")
-    p = base / app_name / "report.json"
-    if not p.exists():
-        return json.dumps({"error": f"No report found at {p}"})
-    return p.read_text(encoding="utf-8")
+    """
+    Return the saved JSON audit report for a previously audited app.
+
+    Searches `<output_dir>/report.json` first (matching `reviewgate check --output-dir <DIR>`),
+    then `<output_dir>/<app_name>/report.json`, and `artifacts_out/<app_name>/report.json`.
+    """
+    candidates: List[Path] = []
+    if output_dir:
+        out_base = Path(output_dir).expanduser()
+        candidates.append(out_base / "report.json")
+        candidates.append(out_base / app_name / "report.json")
+    default_candidate = Path.cwd() / "artifacts_out" / app_name / "report.json"
+    if default_candidate not in candidates:
+        candidates.append(default_candidate)
+
+    for p in candidates:
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+
+    known_secrets = _known_secrets_for_redaction()
+    return _error_json(
+        _redact_recursive(
+            {
+                "status": "error",
+                "error": "saved_audit_not_found",
+                "message": f"No saved audit report found for '{app_name}'.",
+                "searched_paths": [str(p) for p in candidates],
+            },
+            known_secrets,
+        )
+    )
 
 
-@mcp.tool()
+@_rg_tool
 def claim_free_trial(owner: str = "mcp-agent") -> str:
     """
     Claim a 3-run free ReviewGate Cloud Verdict trial key (no credit card required) and save it
@@ -442,9 +615,9 @@ def claim_free_trial(owner: str = "mcp-agent") -> str:
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def create_payment_link(
-    plan: str = "single_run",
+    plan: Literal["single_run", "indie_pro"] = "single_run",
     open_browser: StrictBool = True,
     wait_seconds: StrictInt = 90,
 ) -> str:
@@ -508,7 +681,7 @@ def create_payment_link(
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def activate_paid_key(
     session_id: Optional[str] = None,
     wait_seconds: StrictInt = 45,
@@ -558,7 +731,7 @@ def activate_paid_key(
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def get_billing_status() -> str:
     """
     Inspect current ReviewGate billing tier, remaining cloud verdict quota, and pending checkouts.
@@ -578,7 +751,7 @@ def get_billing_status() -> str:
     return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def macos_notarization_audit(
     bundle_path: Annotated[StrictStr, StringConstraints(min_length=1, max_length=4096)],
     notarytool_log_path: Annotated[StrictStr, StringConstraints(max_length=4096)] = "",
@@ -600,50 +773,43 @@ def macos_notarization_audit(
     """
     known_secrets = _known_secrets_for_redaction()
     if type(submit_to_cloud) is not bool:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_submit_to_cloud",
                 "status_code": 400,
                 "message": "Invalid submit_to_cloud; expected a boolean.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(distribution_channel, str) or distribution_channel not in VALID_DISTRIBUTION_CHANNELS:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_distribution_channel",
                 "status_code": 400,
                 "message": "Invalid distribution_channel; expected 'developer_id' or 'mac_app_store'.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(bundle_path, str) or not bundle_path.strip() or len(bundle_path) > 4096:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_bundle_path",
                 "status_code": 400,
                 "message": "Invalid bundle_path; expected a non-empty path string (<= 4096 chars).",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(notarytool_log_path, str) or len(notarytool_log_path) > 4096:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_notarytool_log_path",
                 "status_code": 400,
                 "message": "Invalid notarytool_log_path; expected a string (<= 4096 chars).",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
 
+    is_err = False
     try:
         res = audit_macos_bundle(
             bundle_path=bundle_path,
@@ -652,10 +818,13 @@ def macos_notarization_audit(
             submit_to_cloud=submit_to_cloud,
         )
     except MacOSBundleSecurityError as exc:
+        is_err = True
         res = exc.to_payload()
     except EnvironmentSetupError as exc:
+        is_err = True
         res = exc.to_mcp_payload()
     except ValueError:
+        is_err = True
         res = {
             "status": "error",
             "error": "invalid_api_url",
@@ -663,6 +832,7 @@ def macos_notarization_audit(
             "message": "Invalid API URL or input parameter.",
         }
     except BillingApiError as exc:
+        is_err = True
         res = {
             "status": "error",
             "error": exc.error_code,
@@ -671,6 +841,7 @@ def macos_notarization_audit(
             "agent_upgrade_hint": AGENT_UPGRADE_HINT,
         }
     except Exception:
+        is_err = True
         res = {
             "status": "error",
             "error": "macos_notarization_audit_failed",
@@ -678,10 +849,13 @@ def macos_notarization_audit(
             "message": "macOS notarization audit failed due to an unexpected internal error.",
         }
     known_secrets = _known_secrets_for_redaction(known_secrets)
-    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+    redacted = _redact_recursive(res, known_secrets)
+    if is_err:
+        return _error_json(redacted)
+    return json.dumps(redacted, indent=2, ensure_ascii=False)
 
 
-@mcp.tool()
+@_rg_tool
 def rescue_rejection(
     rejection_text: Annotated[StrictStr, StringConstraints(min_length=1, max_length=16000)],
     framework: Literal[
@@ -717,61 +891,52 @@ def rescue_rejection(
     """
     known_secrets = _known_secrets_for_redaction()
     if type(submit_to_cloud) is not bool:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_submit_to_cloud",
                 "status_code": 400,
                 "message": "Invalid submit_to_cloud; expected a boolean.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(platform, str) or platform not in VALID_RESCUE_PLATFORMS:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_platform",
                 "status_code": 400,
                 "message": "Invalid platform; expected 'ios' or 'macos'.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(framework, str) or framework not in VALID_RESCUE_FRAMEWORKS:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_framework",
                 "status_code": 400,
                 "message": "Invalid framework identifier.",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(rejection_text, str) or not rejection_text.strip() or len(rejection_text) > 16000:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_rejection_text",
                 "status_code": 400,
                 "message": "Invalid rejection_text; expected a non-empty string (<= 16000 chars).",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
     if not isinstance(bundle_path, str) or len(bundle_path) > 4096:
-        return json.dumps(
+        return _error_json(
             {
                 "status": "error",
                 "error": "invalid_bundle_path",
                 "status_code": 400,
                 "message": "Invalid bundle_path; expected a string (<= 4096 chars).",
-            },
-            indent=2,
-            ensure_ascii=False,
+            }
         )
 
+    is_err = False
     try:
         res = run_rejection_rescue(
             rejection_text=rejection_text,
@@ -781,8 +946,10 @@ def rescue_rejection(
             submit_to_cloud=submit_to_cloud,
         )
     except RejectionRescueValidationError as exc:
+        is_err = True
         res = exc.to_payload()
     except ValueError:
+        is_err = True
         res = {
             "status": "error",
             "error": "invalid_api_url",
@@ -790,6 +957,7 @@ def rescue_rejection(
             "message": "Invalid API URL or input parameter.",
         }
     except BillingApiError as exc:
+        is_err = True
         res = {
             "status": "error",
             "error": exc.error_code,
@@ -798,6 +966,7 @@ def rescue_rejection(
             "agent_upgrade_hint": AGENT_UPGRADE_HINT,
         }
     except Exception:
+        is_err = True
         res = {
             "status": "error",
             "error": "rejection_rescue_failed",
@@ -805,7 +974,10 @@ def rescue_rejection(
             "message": "Rejection rescue failed due to an unexpected internal error.",
         }
     known_secrets = _known_secrets_for_redaction(known_secrets)
-    return json.dumps(_redact_recursive(res, known_secrets), indent=2, ensure_ascii=False)
+    redacted = _redact_recursive(res, known_secrets)
+    if is_err:
+        return _error_json(redacted)
+    return json.dumps(redacted, indent=2, ensure_ascii=False)
 
 
 def run_mcp_server() -> None:
