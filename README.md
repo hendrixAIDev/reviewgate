@@ -1,17 +1,18 @@
-# ReviewGate for iOS & macOS (v0.3.5)
+# ReviewGate for iOS & macOS (v0.3.6)
 
-**Unified Apple Release & Rejection Gate (iOS + macOS) — Zero-Install Cloud Connector (`claude.ai` / ChatGPT) + Open-Source CLI & MCP Server.**
+**Unified Apple Release & Rejection Gate (iOS + macOS) — Zero-Login Web Rejection Rescue, Zero-Install Cloud Connector (`claude.ai` / ChatGPT) & Open-Source CLI / MCP Server.**
 
-Live Showcase & Docs: **https://reviewgate-4in.pages.dev**
+Live Showcase, Hero Rejection Rescue & Docs: **https://reviewgate-4in.pages.dev**
 
-### Claude.ai & ChatGPT Web (Zero-Install Cloud Connector)
+### Zero-Login Hero Rejection Rescue & Cloud Connectors (`claude.ai` / ChatGPT)
 
-No macOS terminal required to diagnose Apple App Store rejections, audit UI screenshots/metadata, run `$0` Guideline preflights, or generate `PrivacyInfo.xcprivacy` manifests:
+No macOS terminal required to diagnose Apple App Store rejections, audit UI screenshots/metadata, run `$0` Guideline preflights, generate `PrivacyInfo.xcprivacy` manifests, or submit feedback:
 
-- **Claude.ai Web / Mobile (`Settings -> Connectors -> Add custom connector`):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/mcp` *(1-click OAuth 2.1 mints 3 free Cloud Credits, `$0`, no card, or binds your existing `rg_...` key)*
+- **Zero-Login Hero Single-Input Rejection Rescue (`https://reviewgate-4in.pages.dev`):** Paste any Apple App Store Connect or macOS Notary rejection notice directly in the homepage hero box (`/api/rescue`) for immediate root-cause diagnosis, fix steps, and a Resolution Center reply draft.
+- **Claude.ai Web / Mobile (`Settings -> Connectors -> Add custom connector`):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/mcp` *(1-click OAuth 2.1 mints 3 free Cloud Credits, `$0`, no card, or binds your existing `rg_...` key via `Bind Existing rg_... API Key`)*
 - **Claude.ai Web Skill Pack (`.zip`):** [Download `reviewgate-claude-skill.zip`](https://reviewgate-4in.pages.dev/downloads/reviewgate-claude-skill.zip) (`Settings -> Capabilities -> Skills -> Upload skill`)
-- **Claude Desktop 1-Click Extension (`.mcpb`):** [Download `reviewgate.mcpb`](https://reviewgate-4in.pages.dev/downloads/reviewgate.mcpb) *(auto-delegates to local macOS `uvx` when installed, or proxies seamlessly to Cloud MCP)*
-- **ChatGPT Custom GPT Actions (OpenAPI 3.1):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/openapi.json` *(Privacy Policy: `https://reviewgate-4in.pages.dev/privacy.html`)*
+- **Claude Desktop 1-Click Extension (`.mcpb`):** [Download `reviewgate.mcpb`](https://reviewgate-4in.pages.dev/downloads/reviewgate.mcpb) *(auto-delegates to local macOS `uvx` when installed, or proxies seamlessly to Cloud MCP with dynamic `~/.reviewgate/credentials.json` `0600` vault hot-reload)*
+- **ChatGPT Custom GPT Actions (OpenAPI 3.1):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/openapi.json` *(Privacy Policy: `https://reviewgate-4in.pages.dev/privacy`)*
 
 ---
 
@@ -65,15 +66,19 @@ uvx --from reviewgate-ios-mcp reviewgate doctor --create-missing-devices
 xcodebuild -scheme <YourScheme> -destination 'generic/platform=iOS Simulator' -derivedDataPath ./build build
 
 # Run local static + pre-ATT MITM + 6-viewport simulator audit
-uvx --from reviewgate-ios-mcp reviewgate check ./build/Build/Products/Debug-iphonesimulator/<YourApp>.app
+# Add --auto-upgrade for same-turn Stripe Checkout auto-resume preserving local simulator findings without re-running the simulator
+uvx --from reviewgate-ios-mcp reviewgate check ./build/Build/Products/Debug-iphonesimulator/<YourApp>.app --auto-upgrade
 
 # Run read-only macOS Desktop Notarization & inside-out signing audit
 uvx --from reviewgate-ios-mcp reviewgate check-mac /path/to/MyDesktopApp.app --channel developer_id
 uvx --from reviewgate-ios-mcp reviewgate check-mac /path/to/MyDesktopApp.dmg --notary-log ./notary_log.json --cloud
 
-# Diagnose an App Store or macOS Notary rejection notice
+# Diagnose an App Store or macOS Notary rejection notice (supports --auto-upgrade)
 uvx --from reviewgate-ios-mcp reviewgate rescue --text "Guideline 4.2 - Minimum Functionality..." --framework swiftui
-uvx --from reviewgate-ios-mcp reviewgate rescue --file ./apple_rejection.txt --bundle /path/to/MyApp.app --platform ios
+uvx --from reviewgate-ios-mcp reviewgate rescue --file ./apple_rejection.txt --bundle /path/to/MyApp.app --platform ios --auto-upgrade
+
+# Submit $0 auto-redacted product feedback or sanitized error reports
+uvx --from reviewgate-ios-mcp reviewgate feedback "Add VisionOS preflight checks" --kind feature
 ```
 
 ### 2. Optional Cloud Guideline Verdict & Zero-Copy-Paste Agentic Checkout (3 Free Runs)
@@ -99,12 +104,15 @@ reviewgate check /path/to/MyApp.app --explore-tabs
 reviewgate billing checkout --plan single_run   # or --plan indie_pro
 reviewgate billing checkout --plan single_run --no-open-browser --wait-seconds 0  # headless/SSH
 
+# Or store an existing key with ZERO shell history exposure (piped via stdin into 0600 vault):
+pbpaste | uvx --from reviewgate-ios-mcp reviewgate billing set-key --stdin
+
 # Or activate any pending checkout manually:
 reviewgate billing activate --wait 60
 reviewgate billing status
 ```
 
-*(You can still export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
+*(Subscribers on `indie_pro` can open the self-serve Stripe Customer Billing Portal via authenticated `POST /v1/billing/portal` or the **Manage Billing & Receipts** button in the post-checkout modal on `https://reviewgate-4in.pages.dev`; one-time `$3.90` `single_run` buyers receive Stripe email receipts automatically. You can also export `REVIEWGATE_API_KEY` manually for CI environments; if `REVIEWGATE_API_KEY` holds an exhausted `rg_trial_*` key while `~/.reviewgate/credentials.json` has an active paid key, ReviewGate automatically prefers the paid key.)*
 
 Every iOS `reviewgate check` scan ends with one line: `PASS`, `PASS WITH WARNINGS`, `INCOMPLETE` or `FAIL`. Without `mitmproxy`, a clean local app earns `PASS` (`exit 0`, noting `1 optional check skipped — install mitmproxy for pre-ATT network capture`).
 
@@ -192,7 +200,7 @@ You can also pass `REVIEWGATE_API_KEY` directly in `env` for headless/CI setups:
 }
 ```
 
-Exposed MCP tools (10):
+Exposed MCP tools (11):
 - `check_environment(create_missing_devices?)` — Inspect macOS, Xcode, iOS Simulator runtime/device form-factor coverage (`iPhone SE`, `iPhone Pro Max`, `iPad Air`), Mach-O tools, and macOS signing/notarization tool readiness with actionable remediation steps (optional `create_missing_devices=true` safely creates missing standard simulator slots via `xcrun simctl create`).
 - `static_manifest_audit(app_bundle_path, repo_path?)` — Fast static Mach-O, `PrivacyInfo.xcprivacy`, `Info.plist`, and StoreKit compliance scan.
 - `live_simulator_audit(app_bundle_path, ..., include_cloud_verdict?)` — Full 6-viewport 3-simulator visual matrix, pre-ATT MITM probe, safe TabBar exploration, automatic pending-checkout redemption, and optional Cloud Verdict API check.
@@ -203,6 +211,7 @@ Exposed MCP tools (10):
 - `create_payment_link(plan?, open_browser?, wait_seconds?)` — Validate & auto-open an official Stripe / Apple Pay checkout link (`single_run` or `indie_pro`) in the local browser for trusted local-config issuers and poll up to `wait_seconds` (`0..120`, default `90s`) for same-turn activation, falling back immediately to `checkout_url` if headless/SSH.
 - `activate_paid_key(session_id?, wait_seconds?)` — Poll and redeem a paid checkout session into `~/.reviewgate/credentials.json` (`0600`) with masked output only.
 - `get_billing_status()` — Inspect active tier, masked key preview, remaining cloud quota, and pending checkouts.
+- `submit_feedback(message, kind?, author_alias?, context?, idempotency_key?)` — Submit user-requested product feedback, UX notes, feature requests, or sanitized error diagnostics (`$0`, 0 credits) to the ReviewGate engineering inbox (`POST /v1/feedback`) with automatic token/email/phone/path redaction.
 
 ---
 
@@ -243,7 +252,7 @@ We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zer
 
 ## Privacy Policy
 
-ReviewGate for iOS & macOS collects only the exact tool parameters you submit (zero unrelated Claude/ChatGPT/IDE conversation history), never sells user data, and never trains AI models on customer code, rejection notices, or screenshots. Full Privacy Policy: **[https://reviewgate-4in.pages.dev/privacy.html](https://reviewgate-4in.pages.dev/privacy.html)** &bull; Terms of Service: **[https://reviewgate-4in.pages.dev/terms.html](https://reviewgate-4in.pages.dev/terms.html)**.
+ReviewGate for iOS & macOS collects only the exact tool parameters you submit (zero unrelated Claude/ChatGPT/IDE conversation history), never sells user data, and never trains AI models on customer code, rejection notices, or screenshots. Full Privacy Policy: **[https://reviewgate-4in.pages.dev/privacy](https://reviewgate-4in.pages.dev/privacy)** &bull; Terms of Service: **[https://reviewgate-4in.pages.dev/terms](https://reviewgate-4in.pages.dev/terms)**.
 
 ---
 
