@@ -16,7 +16,7 @@ try:
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore
 
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from . import __version__
 from .billing_client import (
@@ -139,14 +139,92 @@ def _install_mcp_tool_bridge() -> None:
 _install_mcp_tool_bridge()
 
 
+_LOCAL_TOOL_ANNOTATIONS: Dict[str, ToolAnnotations] = {
+    "check_environment": ToolAnnotations(
+        title="Check macOS & Xcode Environment",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "static_manifest_audit": ToolAnnotations(
+        title="Static iOS Bundle & Privacy Manifest Audit",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "live_simulator_audit": ToolAnnotations(
+        title="Live iOS Simulator & Cloud Verdict Audit",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+    "get_saved_audit": ToolAnnotations(
+        title="Read Saved Audit Report",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+    "claim_free_trial": ToolAnnotations(
+        title="Claim 3 Free ReviewGate Cloud Credits",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+    "create_payment_link": ToolAnnotations(
+        title="Create Stripe Payment Link",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+    "activate_paid_key": ToolAnnotations(
+        title="Activate Paid ReviewGate API Key",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+    "get_billing_status": ToolAnnotations(
+        title="Check ReviewGate Billing & Quota Status",
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+    "macos_notarization_audit": ToolAnnotations(
+        title="macOS Signing & Notarization Audit",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+    "rescue_rejection": ToolAnnotations(
+        title="Rescue App Store & macOS Notary Rejection",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    ),
+}
+
+
 def _rg_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Register tool with cleaned docstring indentation and without 2x structuredContent duplication."""
+    """Register tool with cleaned docstring indentation, explicit MCP ToolAnnotations, and without 2x structuredContent duplication."""
     if fn.__doc__:
         fn.__doc__ = inspect.cleandoc(fn.__doc__)
     sig = inspect.signature(mcp.tool)
+    kwargs: Dict[str, Any] = {}
     if "structured_output" in sig.parameters:
-        return mcp.tool(structured_output=False)(fn)
-    return mcp.tool()(fn)
+        kwargs["structured_output"] = False
+    ann = _LOCAL_TOOL_ANNOTATIONS.get(fn.__name__)
+    if ann is not None and "annotations" in sig.parameters:
+        kwargs["annotations"] = ann
+    return mcp.tool(**kwargs)(fn)
 
 _VERDICT_ALLOWLIST_KEYS = (
     "verdict_id",
@@ -243,19 +321,14 @@ def _sanitize_verdict_for_mcp(verdict: Any, known_secrets: List[str]) -> Any:
 @_rg_tool
 def check_environment(create_missing_devices: StrictBool = False) -> str:
     """
-    Inspect whether this machine is ready for ReviewGate live iOS Simulator and static Mach-O audits.
+    Inspects whether this machine is ready for ReviewGate live iOS Simulator and static Mach-O audits.
 
-    Call `check_environment` FIRST if you are unsure whether the user's machine has macOS, full Xcode,
-    an iOS Simulator runtime, and all 3 required form-factor simulator devices (small iPhone, large iPhone, iPad),
-    or whenever `live_simulator_audit` returns `status: "environment_not_ready"`.
-
-    Returns a clean, secret-free JSON report with `platform`, `ready_for_live_simulator_audit`,
+    Returns a secret-free JSON report with `platform`, `ready_for_live_simulator_audit`,
     `ready_for_static_macho_audit`, `xcode`, `ios_simulator`, `macho_tools`, `mitm_proxy`, and
     ordered `remediation_steps` (empty `[]` when everything is ready).
 
-    When an iOS Simulator runtime is installed but a required device slot (e.g., iPad) is missing,
-    ask the user for permission and call `check_environment(create_missing_devices=True)` to safely
-    create the missing standard simulator device(s) via `xcrun simctl create` (~1s).
+    When `create_missing_devices=True` and an iOS Simulator runtime is installed, creates any missing
+    standard simulator form-factor devices via `xcrun simctl create`.
     """
     known_secrets = _known_secrets_for_redaction()
     if type(create_missing_devices) is not bool:
@@ -276,12 +349,9 @@ def check_environment(create_missing_devices: StrictBool = False) -> str:
 @_rg_tool
 def static_manifest_audit(app_bundle_path: str, repo_path: Optional[str] = None) -> str:
     """
-    Precision static audit of a pre-built `.app` bundle (and optional source repo):
-    inspects PrivacyInfo.xcprivacy, Info.plist, Mach-O Required-Reason API symbols,
-    tracking SDK fingerprints, StoreKit 2 / Paywall compliance, and private API refs.
-
-    Pass a pre-built `.app` bundle in `app_bundle_path` and (optionally) the Swift/ObjC
-    source repository in `repo_path`.
+    Runs a static audit on a pre-built `.app` bundle (and optional Swift/ObjC source repository in `repo_path`).
+    Inspects PrivacyInfo.xcprivacy, Info.plist, Mach-O Required-Reason API symbols, tracking SDK fingerprints,
+    StoreKit 2 / paywall compliance, and private API references, returning structured JSON findings.
     """
     known_secrets = _known_secrets_for_redaction()
     bundle = Path(app_bundle_path).expanduser()
@@ -368,33 +438,22 @@ def live_simulator_audit(
     output_dir: Optional[str] = None,
 ) -> str:
     """
-    Run the full ReviewGate Live iOS Simulator Audit on a pre-built `.app` bundle:
+    Runs the ReviewGate Live iOS Simulator Audit on a pre-built `.app` bundle:
       1) Pre-ATT MITM outbound network & PrivacyInfo.xcprivacy diff (Guideline 5.1.1 / 5.1.2)
       2) 3-device (iPhone SE, iPhone 16 Pro Max, iPad Air) x Light/Dark x 200% Dynamic Type capture
       3) Optional shallow TabBar/Settings/Paywall exploration (<=35s)
-      4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING + agent_fix_prompt.
+      4) Optional Cloud Verdict API call returning Guideline-indexed REJECTION_RISK vs QUALITY_WARNING findings.
 
-    Duration & timeout recovery:
-      - Typical runtime is 60–120s (boots 3 simulators, runs optional pre-ATT capture, captures 6 viewports, and runs optional Cloud Verdict).
-      - Progress updates are streamed via MCP progress notifications when supported by the client.
-      - If your MCP client times out before the response returns, call `get_saved_audit(app_name=..., output_dir=...)` FIRST before retrying so you don't duplicate work or spend a second credit.
+    Runtime & saved output:
+      - Typical runtime is 60-120s and progress updates are streamed via MCP progress notifications when supported.
+      - Completed reports are saved to disk and can be read via `get_saved_audit(app_name=..., output_dir=...)`.
+      - If macOS/Xcode prerequisites are missing, returns structured JSON with `status: "environment_not_ready"`,
+        `code`, `message`, and `remediation_steps`.
 
-    Environment readiness:
-      - Call `check_environment()` first if unsure whether macOS, Xcode, and iOS Simulators are ready.
-      - If prerequisites are missing, returns structured JSON with `status: "environment_not_ready"`,
-        `code`, `message`, `agent_hint`, and `remediation_steps` instead of a raw traceback.
-
-    Reading the result:
-      - `result` is a one-line pass or fail. `local_result` lists blockers, warnings, checks that didn't finish
-        and optional checks that were skipped. Tell the user about skipped checks.
-      - `verdict` is null when no Cloud Verdict ran. The local result still counts.
-
-    Zero-copy-paste billing:
-      - Automatically redeems any newly paid checkout from ~/.reviewgate/credentials.json before calling Cloud Verdict.
-      - Set include_cloud_verdict=False to guarantee 100% local-only execution even if a key is stored.
-      - If Cloud Verdict returns 402 quota_exceeded (or `get_billing_status()` shows `trial_exhausted: true`),
-        ask the user to choose `single_run` ($3.90) or `indie_pro` ($29/mo), then call
-        `create_payment_link(plan='single_run' or 'indie_pro')` and re-run `live_simulator_audit` once paid.
+    Output fields:
+      - `result` summarizes pass or fail; `local_result` lists blockers, warnings, incomplete checks, and skipped optional checks.
+      - `verdict` is null when no Cloud Verdict ran (or when `include_cloud_verdict=False` for 100% local-only execution).
+      - Automatically redeems paid pending checkouts from `~/.reviewgate/credentials.json` when available; returns `402 quota_exceeded` if cloud credits are exhausted.
     """
     try:
         primary_key, fallback_key, effective_api_url, key_meta = resolve_api_key_for_verdict(
@@ -622,24 +681,16 @@ def create_payment_link(
     wait_seconds: StrictInt = 90,
 ) -> str:
     """
-    Create a Stripe / Apple Pay Checkout session with zero API-key copy-paste and optional
-    auto-open browser + same-turn automatic activation.
+    Creates a Stripe Checkout session URL for the requested plan and optionally opens the local browser
+    and polls for payment completion to save the activated key into `~/.reviewgate/credentials.json`.
 
-    Plans:
-      - 'single_run': $3.90 one-time credit (1 Cloud Verdict run)
-      - 'indie_pro': $29.00/month subscription (500 monthly Cloud Verdict runs)
+    Inputs:
+      - `plan`: 'single_run' ($3.90 one-time for 1 Cloud Verdict run) or 'indie_pro' ($29.00/month for 500 runs).
+      - `open_browser`: whether to open the Stripe Checkout URL in the local browser (default True).
+      - `wait_seconds`: polling duration in seconds (0..120, default 90).
 
-    Agent UX guidance:
-      1. Ask or confirm which plan the user wants (`single_run` $3.90 or `indie_pro` $29/mo)
-         BEFORE calling with `open_browser=True` so the browser opens with user consent.
-      2. By default (`open_browser=True, wait_seconds=90`), opens the official Stripe Checkout page
-         in the user's local browser and automatically polls up to `90s` (bounded `0..120`) for
-         Apple Pay / card completion.
-      3. If the returned JSON has `"status": "activated"`, IMMEDIATELY continue the user's audit/task
-         in this same turn without asking the user to type or confirm payment.
-      4. If `"status": "pending_payment"` (e.g., headless/SSH where `browser_opened` is `false`, or
-         payment took longer than `wait_seconds`), display `checkout_url` to the user; once paid,
-         `activate_paid_key()` or the next `live_simulator_audit()` activates it automatically.
+    Returns structured JSON containing `status` ('activated' or 'pending_payment'), `checkout_url`, `session_id`,
+    `browser_opened`, and masked quota metadata.
     """
     known_secrets = _known_secrets_for_redaction()
     try:
@@ -876,18 +927,16 @@ def rescue_rejection(
     submit_to_cloud: StrictBool = True,
 ) -> str:
     """
-    App Store & macOS Notary Rejection Rescue: paste an Apple rejection notice (Guideline 2.1, 2.3,
-    2.5.2, 3.1.1, 3.1.2, 4.0, 4.2, 4.2.2, 4.2.6, 4.3, 4.8, 5.1.1, 5.1.1(v), 5.1.2, ITMS-9xxxx,
-    or macOS Notary failure) to get:
-      - Exact matched guidelines & 2026 precedent archetypes
-      - Strategy call (`CODE_CHANGE_REQUIRED` vs `APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION` vs `HYBRID_CODE_AND_REPLY`)
-      - Concrete framework-specific `agent_fix_plan` file/code tasks & verification checklist
-      - App Review Resolution Center reply draft with [blanks]. Fill them only with changes the user has really made
-        and tested, delete lines that aren't true, and show the user the reply before it goes to Apple.
+    Analyzes an Apple App Store Connect or macOS Notary rejection notice (Guideline 2.1, 2.3, 2.5.2,
+    3.1.1, 3.1.2, 4.0, 4.2, 4.2.2, 4.2.6, 4.3, 4.8, 5.1.1, 5.1.1(v), 5.1.2, ITMS-9xxxx, or macOS Notary
+    failures) and returns structured JSON containing:
+      - Matched guidelines and precedent archetypes
+      - Strategy classification (`CODE_CHANGE_REQUIRED`, `APPEAL_OR_DEMO_ACCOUNT_CLARIFICATION`, or `HYBRID_CODE_AND_REPLY`)
+      - Framework-specific `agent_fix_plan` steps and verification checklist
+      - A draft App Review Resolution Center reply with `[blank]` placeholders for developer review.
 
-    Optionally pass `bundle_path` on macOS to attach hard read-only binary/signing/manifest evidence.
-    When `submit_to_cloud=True` and no API key is configured yet, returns the instant local deterministic
-    preview plus Zero-Typing Agentic Checkout guidance (`claim_free_trial` / `create_payment_link`).
+    Optionally accepts `bundle_path` on macOS to include read-only local binary/signing/manifest evidence.
+    When `submit_to_cloud=True` and no API key is configured, returns the local deterministic preview and billing status.
     """
     known_secrets = _known_secrets_for_redaction()
     if type(submit_to_cloud) is not bool:

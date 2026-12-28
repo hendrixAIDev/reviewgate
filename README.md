@@ -1,8 +1,19 @@
-# ReviewGate (v0.3.2)
+# ReviewGate for iOS & macOS (v0.3.3)
 
-**Unified Apple Release & Rejection Gate (iOS + macOS) CLI + MCP Server for Coding Agents.**
+**Unified Apple Release & Rejection Gate (iOS + macOS) — Zero-Install Cloud Connector (`claude.ai` / ChatGPT) + Open-Source CLI & MCP Server.**
 
 Live Showcase & Docs: **https://reviewgate-4in.pages.dev**
+
+### Claude.ai & ChatGPT Web (Zero-Install Cloud Connector)
+
+No macOS terminal required to diagnose Apple App Store rejections, audit UI screenshots/metadata, run `$0` Guideline preflights, or generate `PrivacyInfo.xcprivacy` manifests:
+
+- **Claude.ai Web / Mobile (`Settings -> Connectors -> Add custom connector`):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/mcp` *(1-click OAuth 2.1 mints 3 free Cloud Credits, `$0`, no card, or binds your existing `rg_...` key)*
+- **Claude.ai Web Skill Pack (`.zip`):** [Download `reviewgate-claude-skill.zip`](https://reviewgate-4in.pages.dev/downloads/reviewgate-claude-skill.zip) (`Settings -> Capabilities -> Skills -> Upload skill`)
+- **Claude Desktop 1-Click Extension (`.mcpb`):** [Download `reviewgate.mcpb`](https://reviewgate-4in.pages.dev/downloads/reviewgate.mcpb) *(auto-delegates to local macOS `uvx` when installed, or proxies seamlessly to Cloud MCP)*
+- **ChatGPT Custom GPT Actions (OpenAPI 3.1):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/openapi.json` *(Privacy Policy: `https://reviewgate-4in.pages.dev/privacy.html`)*
+
+---
 
 ReviewGate gives indie iOS & macOS developers and coding agents (Claude Code, Codex, Cursor) automated pre-submission checks and live rejection rescue sharing one API-key vault and Zero-Typing Agentic Stripe Checkout:
 
@@ -227,6 +238,12 @@ We audited 10 freshly compiled 2025–2026 open-source SwiftUI iOS apps with zer
 - For a manifest gap, `REJECTION_RISK` means a possible `ITMS-91053` email or refused upload, not a certain rejection. At least one app here is on the App Store without a manifest in its repo
 - **7/7** running apps had visual / HIG / accessibility warnings
 - **0** undeclared tracker hosts flagged in the captured cold-launch pre-ATT window across this 10-app cohort
+
+---
+
+## Privacy Policy
+
+ReviewGate for iOS & macOS collects only the exact tool parameters you submit (zero unrelated Claude/ChatGPT/IDE conversation history), never sells user data, and never trains AI models on customer code, rejection notices, or screenshots. Full Privacy Policy: **[https://reviewgate-4in.pages.dev/privacy.html](https://reviewgate-4in.pages.dev/privacy.html)** &bull; Terms of Service: **[https://reviewgate-4in.pages.dev/terms.html](https://reviewgate-4in.pages.dev/terms.html)**.
 
 ---
 
