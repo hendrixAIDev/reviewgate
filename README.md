@@ -1,4 +1,4 @@
-# ReviewGate for iOS & macOS (v0.3.4)
+# ReviewGate for iOS & macOS (v0.3.5)
 
 **Unified Apple Release & Rejection Gate (iOS + macOS) — Zero-Install Cloud Connector (`claude.ai` / ChatGPT) + Open-Source CLI & MCP Server.**
 
