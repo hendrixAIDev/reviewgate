@@ -35,6 +35,12 @@ from .billing_client import (
     safe_error_message,
 )
 from .environment_doctor import EnvironmentSetupError, inspect_environment
+from .feedback_client import (
+    VALID_FEEDBACK_KINDS,
+    FeedbackApiError,
+    FeedbackValidationError,
+    submit_feedback as _submit_feedback_api,
+)
 from .macos_notarization import (
     VALID_DISTRIBUTION_CHANNELS,
     MacOSBundleSecurityError,
@@ -208,6 +214,13 @@ _LOCAL_TOOL_ANNOTATIONS: Dict[str, ToolAnnotations] = {
         readOnlyHint=False,
         destructiveHint=False,
         idempotentHint=False,
+        openWorldHint=True,
+    ),
+    "submit_feedback": ToolAnnotations(
+        title="Submit Product Feedback or Error Report",
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
         openWorldHint=True,
     ),
 }
@@ -1023,6 +1036,92 @@ def rescue_rejection(
             "message": "Rejection rescue failed due to an unexpected internal error.",
         }
     known_secrets = _known_secrets_for_redaction(known_secrets)
+    redacted = _redact_recursive(res, known_secrets)
+    if is_err:
+        return _error_json(redacted)
+    return json.dumps(redacted, indent=2, ensure_ascii=False)
+
+
+@_rg_tool
+def submit_feedback(
+    message: Annotated[StrictStr, StringConstraints(min_length=1, max_length=2000)],
+    kind: Literal["bug", "ux", "feature", "praise", "error_report"] = "bug",
+    author_alias: Annotated[StrictStr, StringConstraints(max_length=64)] = "",
+    context: Optional[Dict[str, Any]] = None,
+    idempotency_key: Annotated[StrictStr, StringConstraints(max_length=80)] = "",
+) -> str:
+    """
+    Submits user-requested product feedback, UX notes, feature requests, or sanitized error diagnostics
+    to the ReviewGate engineering inbox. Free ($0, 0 credits); emails, phone numbers, local home paths,
+    and API keys are automatically redacted before transmission.
+    """
+    known_secrets = _known_secrets_for_redaction()
+    if not isinstance(message, str) or not message.strip() or len(message) > 2000:
+        return _error_json(
+            {
+                "status": "error",
+                "error": "invalid_message",
+                "status_code": 400,
+                "message": "Invalid message; expected a non-empty string (<= 2000 chars).",
+            }
+        )
+    if not isinstance(kind, str) or kind not in VALID_FEEDBACK_KINDS:
+        return _error_json(
+            {
+                "status": "error",
+                "error": "invalid_kind",
+                "status_code": 400,
+                "message": "Invalid kind; expected one of: bug, ux, feature, praise, error_report.",
+            }
+        )
+    if context is not None and not isinstance(context, dict):
+        return _error_json(
+            {
+                "status": "error",
+                "error": "invalid_context",
+                "status_code": 400,
+                "message": "Invalid context; expected a JSON object.",
+            }
+        )
+
+    is_err = False
+    try:
+        res = _submit_feedback_api(
+            message,
+            kind=kind,
+            surface="mcp",
+            author_alias=author_alias or None,
+            context=context,
+            idempotency_key=idempotency_key or None,
+            version=__version__,
+        )
+    except FeedbackValidationError as exc:
+        is_err = True
+        res = {
+            "status": "error",
+            "error": exc.code,
+            "status_code": 400,
+            "message": exc.message,
+        }
+    except FeedbackApiError as exc:
+        is_err = True
+        res = {
+            "status": "error",
+            "error": exc.code,
+            "status_code": exc.status_code,
+            "message": exc.message,
+        }
+        if exc.retry_after_seconds is not None:
+            res["retry_after_seconds"] = exc.retry_after_seconds
+    except Exception:
+        is_err = True
+        res = {
+            "status": "error",
+            "error": "feedback_submission_failed",
+            "status_code": 500,
+            "message": "Feedback submission failed due to an unexpected internal error.",
+        }
+
     redacted = _redact_recursive(res, known_secrets)
     if is_err:
         return _error_json(redacted)

@@ -34,6 +34,12 @@ from .billing_client import (
     safe_error_message,
 )
 from .environment_doctor import EnvironmentSetupError, inspect_environment
+from .feedback_client import (
+    VALID_FEEDBACK_KINDS,
+    FeedbackApiError,
+    FeedbackValidationError,
+    submit_feedback as _submit_feedback,
+)
 from .macos_notarization import (
     VALID_DISTRIBUTION_CHANNELS,
     MacOSBundleSecurityError,
@@ -892,6 +898,53 @@ def _cmd_build_hook(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    ctx: dict[str, Any] = {}
+    if args.command_name:
+        ctx["command"] = args.command_name
+    if args.error_code:
+        ctx["error_code"] = args.error_code
+
+    try:
+        res = _submit_feedback(
+            args.message,
+            kind=args.kind,
+            surface="cli",
+            author_alias=args.alias,
+            context=ctx or None,
+            api_url=args.api_url,
+            version=__version__,
+        )
+    except FeedbackValidationError as exc:
+        payload = {"status": "error", "error": exc.code, "message": exc.message}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"[ReviewGate Feedback Error ({exc.code})]: {exc.message}", file=sys.stderr)
+        return 1
+    except FeedbackApiError as exc:
+        payload: dict[str, Any] = {
+            "status": "error",
+            "error": exc.code,
+            "status_code": exc.status_code,
+            "message": exc.message,
+        }
+        if exc.retry_after_seconds is not None:
+            payload["retry_after_seconds"] = exc.retry_after_seconds
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            status_str = f" (HTTP {exc.status_code})" if exc.status_code else ""
+            print(f"[ReviewGate Feedback Error{status_str}]: {exc.message}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Feedback submitted to ReviewGate inbox (id: {res['id']})")
+    return 0
+
+
 class _CLIUsageError(Exception):
     def __init__(self, message: str, usage: str) -> None:
         super().__init__(message)
@@ -1059,6 +1112,37 @@ def main(argv=None) -> int:
     p_hook = sub.add_parser("build-hook", help="Compile libSimProxyHook.dylib for iphonesimulator")
     p_hook.add_argument("--force", action="store_true", help="Force rebuild even if cached")
     p_hook.set_defaults(func=_cmd_build_hook)
+
+    p_feedback = sub.add_parser(
+        "feedback",
+        help="Submit scrubbed product feedback or an error report to the ReviewGate engineering inbox ($0)",
+    )
+    p_feedback.add_argument("message", help="Feedback message or sanitized error description (max 2000 chars)")
+    p_feedback.add_argument(
+        "--kind",
+        choices=list(VALID_FEEDBACK_KINDS),
+        default="bug",
+        help="Feedback category (default: bug)",
+    )
+    p_feedback.add_argument(
+        "--command",
+        dest="command_name",
+        default=None,
+        help="Optional ReviewGate subcommand associated with this report (e.g. check, check-mac, rescue)",
+    )
+    p_feedback.add_argument(
+        "--error-code",
+        default=None,
+        help="Optional ReviewGate error code associated with this report",
+    )
+    p_feedback.add_argument(
+        "--alias",
+        default=None,
+        help="Optional non-PII handle or first name (max 64 chars)",
+    )
+    p_feedback.add_argument("--api-url", default=None, help="Optional Verdict API base URL override")
+    p_feedback.add_argument("--json", action="store_true", help="Print JSON output")
+    p_feedback.set_defaults(func=_cmd_feedback)
 
     try:
         args = parser.parse_args(raw_argv)

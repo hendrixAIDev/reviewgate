@@ -24,5 +24,7 @@ Use this skill when preparing an iOS or macOS app for Apple App Store submission
      uvx --from reviewgate-ios-mcp reviewgate check ./MyApp.app
      uvx --from reviewgate-ios-mcp reviewgate check-mac ./MyDesktopApp.app --channel developer_id
      ```
+5. **Product Feedback & Error Reports ($0, 0 Credits):**
+   - `submit_feedback` (MCP tool) or `reviewgate feedback "<message>"` (CLI) relays user-requested feedback, UX notes, feature requests, or sanitized error diagnostics to the ReviewGate engineering inbox with automatic token/email/phone/path redaction.
 
 See `references/apple-rejection-playbook.md` for Apple's top rejection codes, Required-Reason API codes, and Resolution Center reply structure.
