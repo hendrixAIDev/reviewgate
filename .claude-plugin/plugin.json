@@ -2,7 +2,7 @@
   "name": "reviewgate-ios",
   "displayName": "ReviewGate for iOS & macOS",
   "version": "0.3.6",
-  "description": "Apple App Store & macOS Notarization pre-submission gate and Rejection Rescue plugin for iOS/macOS developers (ITMS-91053 PrivacyInfo.xcprivacy generator, $0 Guideline preflight, Cloud VLM screenshot verdicts, and App Review Resolution Center drafts).",
+  "description": "Apple App Store & macOS Notarization pre-submission gate and Rejection Rescue plugin for iOS/macOS developers: deterministic $0 Guideline preflight and ITMS-91053 PrivacyInfo.xcprivacy XML generator, plus screenshot compliance verdicts and App Review Resolution Center reply drafts written by Google Gemini AI models operated by Google.",
   "author": {
     "name": "ReviewGate (hendrixAIDev)",
     "email": "hendrix.ai.dev@gmail.com",

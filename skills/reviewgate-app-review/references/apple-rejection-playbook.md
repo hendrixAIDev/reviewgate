@@ -28,8 +28,8 @@
 3. State concrete, factual changes made (never invent tests or fixes not yet verified by the developer).
 4. Include clear verification steps and non-2FA demo credentials if applicable.
 
-## 4. Connect ReviewGate Cloud or Local macOS CLI
+## 4. ReviewGate Connector & Model Disclosure
 
-- **Claude.ai / ChatGPT Remote Web MCP:** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/mcp`
-- **ChatGPT Custom GPT OpenAPI Schema:** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/openapi.json`
-- **macOS Local Simulator & Binary Audit CLI (MIT):** `uvx --from reviewgate-ios-mcp reviewgate check ./MyApp.app`
+- **Declared Remote MCP Server (`reviewgate-ios`):** `https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev/mcp`
+- **Deterministic `$0` Tools (No AI Model):** `check_guideline_preflight`, `privacy_manifest_generator`
+- **AI-Generated Outputs (`rescue_rejection`, `verdict_audit`):** Written using Google Gemini AI models operated by Google. All generated code remediation plans and Resolution Center reply drafts require human developer verification before submission to Apple.
