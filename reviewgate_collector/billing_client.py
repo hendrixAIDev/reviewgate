@@ -40,6 +40,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from . import __version__
+
 DEFAULT_REVIEWGATE_API_URL = "https://reviewgate-verdict-api.hendrix-ai-dev.workers.dev"
 DEFAULT_CREDENTIALS_PATH = "~/.reviewgate/credentials.json"
 ENV_CREDENTIALS_PATH = "REVIEWGATE_CREDENTIALS_PATH"
@@ -125,9 +127,9 @@ KNOWN_UPSTREAM_ERROR_CODES = frozenset(
 )
 
 AGENT_UPGRADE_HINT = (
-    "Ask the user to pick single_run ($3.90) or indie_pro ($29/mo), then call MCP tool "
-    "create_payment_link(plan='single_run' or 'indie_pro', open_browser=True, wait_seconds=90) "
-    "to open Stripe / Apple Pay directly and auto-activate the paid key in the same turn."
+    "Available upgrade plans: single_run ($3.90, 1 credit) or indie_pro ($29/mo, 500 monthly credits) "
+    "via create_payment_link(plan='single_run' | 'indie_pro') or https://reviewgate-4in.pages.dev/#pricing. "
+    "Paid keys activate into ~/.reviewgate/credentials.json automatically after Stripe Checkout completes."
 )
 
 SAFE_ERROR_MESSAGES: Dict[str, str] = {
@@ -1190,7 +1192,7 @@ def _http_json(
     expected_origin = normalize_issuer_origin(url)
     req_headers: Dict[str, str] = {
         "Accept": "application/json",
-        "User-Agent": "reviewgate-collector/0.2.1",
+        "User-Agent": f"reviewgate-collector/{__version__}",
     }
     if headers:
         req_headers.update(headers)
@@ -1989,8 +1991,8 @@ def create_agent_payment_link(
                     "key_preview": redeem_res.get("key_preview"),
                     "credentials_path": redeem_res.get("credentials_path", str(cred_path)),
                     "next_action": (
-                        "Payment completed and API key activated automatically. "
-                        "Immediately continue the user's task in this same turn without waiting for user input."
+                        "Payment completed and paid API key saved to ~/.reviewgate/credentials.json (0600). "
+                        "The blocked audit or rescue call can resume automatically in the same turn."
                     ),
                 },
                 redaction_secrets,
@@ -2062,14 +2064,13 @@ def create_agent_payment_link(
             "redeem_expires_at": srv_redeem_exp,
             "expires_in_seconds": expires_in_seconds,
             "next_action": (
-                "Browser checkout opened. Once payment completes, call activate_paid_key or re-run the audit to activate automatically."
+                "Stripe Checkout opened in the local browser. Once payment completes, activate_paid_key() or the next audit call activates the paid key automatically."
                 if browser_opened
-                else "Share checkout_url with the user so they can complete Apple Pay / Stripe Checkout. Once paid, call activate_paid_key or re-run the audit to activate automatically."
+                else "Stripe Checkout URL is ready. Once payment completes at checkout_url, activate_paid_key() or the next audit call activates the paid key automatically."
             ),
             "instructions": (
-                f"Open this Stripe / Apple Pay checkout link ({amount_display}): {checkout_url}\n"
-                "No need to copy an API key! Once payment completes, either call activate_paid_key() "
-                "or simply run live_simulator_audit() again — ReviewGate activates your paid key automatically."
+                f"Stripe Checkout link ({amount_display}): {checkout_url}\n"
+                "Once payment completes, activate_paid_key() or the next audit/rescue run activates the paid key automatically into ~/.reviewgate/credentials.json."
             ),
         },
         [nonce, *_get_in_flight_secrets()],
@@ -2497,6 +2498,128 @@ def _allowlist_quota_payload(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "free_quota_limit": free_limit,
         "remaining": remaining,
     }
+
+
+_API_KEY_FORMAT_RE = re.compile(r"^rg_[A-Za-z0-9_]{8,128}$")
+
+
+def set_api_key_in_vault(
+    raw_key: str,
+    api_url: Optional[str] = None,
+    *,
+    verify_remote: bool = True,
+    credentials_path: Optional[Path | str] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Validate and store a ReviewGate `rg_...` API key into `~/.reviewgate/credentials.json` (`0600`).
+
+    Never returns the raw key in its response dict or error messages.
+    """
+    if not isinstance(raw_key, str):
+        raise ValueError("Invalid API key; expected a non-empty rg_... string.")
+    clean_key = raw_key
+    if clean_key.endswith("\r\n"):
+        clean_key = clean_key[:-2]
+    elif clean_key.endswith("\n"):
+        clean_key = clean_key[:-1]
+    clean_key = clean_key.strip()
+    if not _API_KEY_FORMAT_RE.fullmatch(clean_key):
+        raise ValueError("Invalid API key format; expected an rg_... key with no whitespace.")
+
+    _record_in_flight_secret(clean_key)
+    cred_path = resolve_credentials_path(credentials_path)
+    vault_snapshot = read_vault(cred_path)
+    target_origin = _resolve_target_issuer(api_url, vault_snapshot)
+
+    if is_sandbox_api_key(clean_key):
+        inferred_mode = "sandbox"
+        inferred_tier = "sandbox_pro" if "pro" in clean_key.lower() else "sandbox_single"
+    elif clean_key.startswith("rg_pro_"):
+        inferred_mode = "live"
+        inferred_tier = "indie_pro"
+    elif clean_key.startswith("rg_paid_"):
+        inferred_mode = "live"
+        inferred_tier = "single_run"
+    elif is_trial_api_key(clean_key):
+        inferred_mode = "live"
+        inferred_tier = "trial"
+    else:
+        inferred_mode = "live"
+        inferred_tier = "single_run"
+
+    verified_quota: Optional[Dict[str, Any]] = None
+    verification_status = "skipped"
+    if verify_remote:
+        try:
+            q_status, _hdrs, q_data = _http_json(
+                "GET",
+                f"{target_origin}/v1/quota",
+                headers={"X-API-Key": clean_key},
+                timeout=timeout,
+            )
+            if q_status == 200:
+                verified_quota = _allowlist_quota_payload(q_data)
+                verification_status = "verified"
+                if verified_quota and verified_quota.get("api_key_tier") and verified_quota["api_key_tier"] != "unknown":
+                    inferred_tier = str(verified_quota["api_key_tier"])
+            elif q_status in (401, 403):
+                code = _extract_error_code(q_data, q_status)
+                raise BillingApiError(
+                    safe_error_message(code, f"API key rejected by server (HTTP {q_status})."),
+                    status_code=q_status,
+                    error_code=code,
+                )
+            else:
+                verification_status = f"unverified_http_{q_status}"
+        except BillingApiError as exc:
+            if exc.status_code in (401, 403):
+                raise
+            verification_status = "unverified_network"
+
+    inferred_plan = "indie_pro" if inferred_tier in ("indie_pro", "pro") else ("trial" if inferred_tier == "trial" else "single_run")
+    rem_hint = verified_quota["remaining"] if verified_quota else None
+    period_end_hint = verified_quota.get("current_period_end") if verified_quota else None
+    now_sec = int(time.time())
+
+    with _vault_lock(cred_path) as (dir_fd, cred_name):
+        vault = _read_vault_unlocked(dir_fd, cred_name)
+        _upsert_key_record(
+            vault,
+            {
+                "key_id": _key_id_for_secret(clean_key),
+                "api_key": clean_key,
+                "tier": inferred_tier,
+                "plan": inferred_plan,
+                "mode": inferred_mode,
+                "issuer_origin": target_origin,
+                "session_id": None,
+                "quota_remaining_hint": rem_hint,
+                "period_end_hint": period_end_hint,
+                "exhausted_at": now_sec if (rem_hint == 0 and inferred_plan != "indie_pro") else None,
+                "exhausted_until": None,
+                "activated_at": now_sec,
+            },
+        )
+        if inferred_mode == "live":
+            vault["api_url"] = target_origin
+        _write_vault_unlocked(dir_fd, cred_name, vault)
+
+    out: Dict[str, Any] = {
+        "status": "stored",
+        "stored": True,
+        "tier": inferred_tier,
+        "plan": inferred_plan,
+        "mode": inferred_mode,
+        "key_preview": mask_api_key(clean_key),
+        "api_url": target_origin,
+        "credentials_path": str(cred_path),
+        "verification": verification_status,
+    }
+    if verified_quota is not None:
+        out["quota"] = verified_quota
+        out["quota_remaining"] = verified_quota["remaining"]
+        out["quota_limit"] = verified_quota["free_quota_limit"]
+    return redact_sensitive_payload(out, [clean_key, *_get_in_flight_secrets()])
 
 
 def get_billing_status(
