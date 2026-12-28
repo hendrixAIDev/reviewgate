@@ -1,0 +1,29 @@
+{
+  "name": "reviewgate-ios",
+  "displayName": "ReviewGate for iOS & macOS",
+  "version": "0.3.3",
+  "description": "Apple App Store & macOS Notarization pre-submission gate and Rejection Rescue plugin for iOS/macOS developers (ITMS-91053 PrivacyInfo.xcprivacy generator, $0 Guideline preflight, Cloud VLM screenshot verdicts, and App Review Resolution Center drafts).",
+  "author": {
+    "name": "ReviewGate (hendrixAIDev)",
+    "email": "hendrix.ai.dev@gmail.com",
+    "url": "https://reviewgate-4in.pages.dev"
+  },
+  "homepage": "https://reviewgate-4in.pages.dev",
+  "repository": "https://github.com/hendrixAIDev/reviewgate",
+  "license": "MIT",
+  "keywords": [
+    "ios",
+    "macos",
+    "app-store",
+    "apple-review",
+    "swiftui",
+    "xcode",
+    "notarization",
+    "privacy-manifest",
+    "itms-91053"
+  ],
+  "mcpServers": "./.mcp.json",
+  "skills": [
+    "./skills/reviewgate-app-review"
+  ]
+}
