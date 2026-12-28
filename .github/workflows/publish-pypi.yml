@@ -263,7 +263,7 @@ jobs:
                   "macos_notarization_audit",
                   "rescue_rejection",
                   "static_manifest_audit",
-        "submit_feedback",
+                  "submit_feedback",
               ]
               if tools != expected_tools:
                   raise SystemExit(f"Unexpected MCP tools: {tools} (expected {expected_tools})")
