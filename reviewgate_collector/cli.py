@@ -1389,10 +1389,14 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
     if args.error_code:
         ctx["error_code"] = args.error_code
 
+    resolved_kind = args.kind or args.category or "general"
+    resolved_category = args.category
+
     try:
         res = _submit_feedback(
             args.message,
-            kind=args.kind,
+            kind=resolved_kind,
+            category=resolved_category,
             surface="cli",
             author_alias=args.alias,
             context=ctx or None,
@@ -1400,7 +1404,7 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
             version=__version__,
         )
     except FeedbackValidationError as exc:
-        payload = {"status": "error", "error": exc.code, "message": exc.message}
+        payload = {"ok": False, "status": "error", "error": exc.code, "message": exc.message}
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
@@ -1653,8 +1657,14 @@ def main(argv=None) -> int:
     p_feedback.add_argument(
         "--kind",
         choices=list(VALID_FEEDBACK_KINDS),
-        default="bug",
-        help="Feedback category (default: bug)",
+        default=None,
+        help="Feedback category (default: general; use 'bug' or 'error' for technical bugs)",
+    )
+    p_feedback.add_argument(
+        "--category",
+        choices=list(VALID_FEEDBACK_KINDS),
+        default=None,
+        help="Optional explicit routing category ('bug'/'error' vs 'ux'/'feature'/'general')",
     )
     p_feedback.add_argument(
         "--command",

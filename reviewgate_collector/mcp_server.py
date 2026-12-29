@@ -36,10 +36,12 @@ from .billing_client import (
 )
 from .environment_doctor import EnvironmentSetupError, inspect_environment
 from .feedback_client import (
+    VALID_FEEDBACK_CATEGORIES,
     VALID_FEEDBACK_KINDS,
     FeedbackApiError,
     FeedbackValidationError,
     submit_feedback as _submit_feedback_api,
+    validate_feedback_payload as _validate_feedback_payload,
 )
 from .macos_notarization import (
     VALID_DISTRIBUTION_CHANNELS,
@@ -1045,7 +1047,8 @@ def rescue_rejection(
 @_rg_tool
 def submit_feedback(
     message: Annotated[StrictStr, StringConstraints(min_length=1, max_length=2000)],
-    kind: Literal["bug", "ux", "feature", "praise", "error_report"] = "bug",
+    kind: Literal["general", "feature", "ux", "bug", "error", "error_report", "praise"] = "general",
+    category: Optional[Literal["general", "feature", "ux", "bug", "error", "error_report", "praise"]] = None,
     author_alias: Annotated[StrictStr, StringConstraints(max_length=64)] = "",
     context: Optional[Dict[str, Any]] = None,
     idempotency_key: Annotated[StrictStr, StringConstraints(max_length=80)] = "",
@@ -1056,31 +1059,54 @@ def submit_feedback(
     and API keys are automatically redacted before transmission.
     """
     known_secrets = _known_secrets_for_redaction()
-    if not isinstance(message, str) or not message.strip() or len(message) > 2000:
-        return _error_json(
-            {
-                "status": "error",
-                "error": "invalid_message",
-                "status_code": 400,
-                "message": "Invalid message; expected a non-empty string (<= 2000 chars).",
-            }
-        )
     if not isinstance(kind, str) or kind not in VALID_FEEDBACK_KINDS:
         return _error_json(
             {
+                "ok": False,
                 "status": "error",
                 "error": "invalid_kind",
                 "status_code": 400,
-                "message": "Invalid kind; expected one of: bug, ux, feature, praise, error_report.",
+                "message": "Invalid kind; expected one of: general, feature, ux, bug, error, error_report, praise.",
+            }
+        )
+    if category is not None and (not isinstance(category, str) or category not in VALID_FEEDBACK_CATEGORIES):
+        return _error_json(
+            {
+                "ok": False,
+                "status": "error",
+                "error": "invalid_category",
+                "status_code": 400,
+                "message": "Invalid category; expected one of: general, feature, ux, bug, error, error_report, praise.",
             }
         )
     if context is not None and not isinstance(context, dict):
         return _error_json(
             {
+                "ok": False,
                 "status": "error",
                 "error": "invalid_context",
                 "status_code": 400,
                 "message": "Invalid context; expected a JSON object.",
+            }
+        )
+    try:
+        _validate_feedback_payload(
+            message,
+            kind=kind,
+            category=category,
+            surface="mcp",
+            author_alias=author_alias or None,
+            idempotency_key=idempotency_key or None,
+            context=context,
+        )
+    except FeedbackValidationError as exc:
+        return _error_json(
+            {
+                "ok": False,
+                "status": "error",
+                "error": exc.code,
+                "status_code": 400,
+                "message": exc.message,
             }
         )
 
@@ -1089,6 +1115,7 @@ def submit_feedback(
         res = _submit_feedback_api(
             message,
             kind=kind,
+            category=category,
             surface="mcp",
             author_alias=author_alias or None,
             context=context,
@@ -1098,6 +1125,7 @@ def submit_feedback(
     except FeedbackValidationError as exc:
         is_err = True
         res = {
+            "ok": False,
             "status": "error",
             "error": exc.code,
             "status_code": 400,
@@ -1106,6 +1134,7 @@ def submit_feedback(
     except FeedbackApiError as exc:
         is_err = True
         res = {
+            "ok": False,
             "status": "error",
             "error": exc.code,
             "status_code": exc.status_code,
@@ -1116,6 +1145,7 @@ def submit_feedback(
     except Exception:
         is_err = True
         res = {
+            "ok": False,
             "status": "error",
             "error": "feedback_submission_failed",
             "status_code": 500,

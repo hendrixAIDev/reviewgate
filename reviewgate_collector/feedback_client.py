@@ -21,8 +21,19 @@ from .billing_client import (
     redact_sensitive_text,
 )
 
-VALID_FEEDBACK_KINDS: Tuple[str, ...] = ("bug", "ux", "feature", "praise", "error_report")
+VALID_FEEDBACK_KINDS: Tuple[str, ...] = (
+    "general",
+    "feature",
+    "ux",
+    "bug",
+    "error",
+    "error_report",
+    "praise",
+)
+VALID_FEEDBACK_CATEGORIES: Tuple[str, ...] = VALID_FEEDBACK_KINDS
 VALID_FEEDBACK_SURFACES: Tuple[str, ...] = ("web", "cli", "mcp", "connector")
+
+INVALID_FEEDBACK_PAYLOAD_MESSAGE = "Please provide a descriptive feedback message (at least 8 characters)."
 
 MAX_FEEDBACK_MESSAGE_CHARS = 2000
 MAX_FEEDBACK_RAW_MESSAGE_CHARS = 4096
@@ -63,6 +74,143 @@ _PHONE_US_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[
 _PHONE_CN_RE = re.compile(r"(?<![A-Za-z0-9_./-])1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?![A-Za-z0-9_-])")
 _HOME_PATH_SLASH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'`\\]+/")
 _HOME_PATH_END_RE = re.compile(r"/(?:Users|home)/[^/\s\"'`\\]+(?=$|[\s\"'`])")
+
+# Anti-fuzz / anti-scanner local validation patterns (mirrors edge feedback.ts)
+_DISALLOWED_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_REPEATED_CHAR_10_RE = re.compile(r"(.)\1{9,}")
+_PRINTF_PROBE_RE = re.compile(r"(%[0-9.*$-]*[sdnxXpu]){2,}|%[0-9$]*n\b")
+_BARE_FUZZ_TOKENS = frozenset(
+    {
+        "0",
+        "1",
+        "-1",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "nan",
+        "[]",
+        "{}",
+        "test",
+        "testing",
+        "ping",
+        "probe",
+        "fuzz",
+    }
+)
+_SCANNER_PROBE_SUBSTRINGS: Tuple[str, ...] = (
+    "/tmp/pp-fuzz",
+    "pp-fuzz",
+    "__proto__",
+    "constructor.prototype",
+    "${jndi:",
+    "<script",
+    "javascript:",
+    "../../etc/",
+    "/etc/passwd",
+    "sqlmap",
+)
+
+
+def _contains_disallowed_control_chars(val: Any, depth: int = 0, state: Optional[List[int]] = None) -> bool:
+    counter = state if state is not None else [0]
+    counter[0] += 1
+    if counter[0] > MAX_FEEDBACK_CONTEXT_NODES * 2 or depth > MAX_FEEDBACK_CONTEXT_DEPTH + 2:
+        return False
+    if isinstance(val, str):
+        return bool(_DISALLOWED_CONTROL_CHAR_RE.search(val))
+    if isinstance(val, list):
+        return any(_contains_disallowed_control_chars(item, depth + 1, counter) for item in val)
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if isinstance(k, str) and _DISALLOWED_CONTROL_CHAR_RE.search(k):
+                return True
+            if _contains_disallowed_control_chars(v, depth + 1, counter):
+                return True
+    return False
+
+
+def is_fuzz_or_scanner_message(raw_message: str) -> bool:
+    """Return True if raw_message looks like automated fuzzer or security-scanner noise."""
+    if not isinstance(raw_message, str):
+        return True
+    if _DISALLOWED_CONTROL_CHAR_RE.search(raw_message):
+        return True
+    trimmed = raw_message.strip()
+    if not trimmed:
+        return True
+
+    cjk_count = len(_CJK_CHAR_RE.findall(trimmed))
+    if len(trimmed) < 8 and cjk_count < 4:
+        return True
+
+    lower = trimmed.lower()
+    if lower in _BARE_FUZZ_TOKENS:
+        return True
+
+    alpha_or_cjk_count = sum(1 for ch in trimmed if ch.isalpha() or ("\u4e00" <= ch <= "\u9fff"))
+    if alpha_or_cjk_count < 2:
+        return True
+
+    if _REPEATED_CHAR_10_RE.search(trimmed):
+        return True
+    if _PRINTF_PROBE_RE.search(trimmed):
+        return True
+
+    for needle in _SCANNER_PROBE_SUBSTRINGS:
+        if needle in lower:
+            return True
+
+    return False
+
+
+def validate_feedback_payload(
+    message: Any,
+    *,
+    kind: Optional[str] = None,
+    category: Optional[str] = None,
+    surface: Optional[str] = None,
+    author_alias: Optional[str] = None,
+    contact: Optional[str] = None,
+    version: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Validate feedback strings against control-char injection and automated fuzz/scanner payloads."""
+    for candidate in (
+        message,
+        kind,
+        category,
+        surface,
+        author_alias,
+        contact,
+        version,
+        idempotency_key,
+        context,
+        metadata,
+    ):
+        if _contains_disallowed_control_chars(candidate):
+            raise FeedbackValidationError("invalid_feedback_payload", INVALID_FEEDBACK_PAYLOAD_MESSAGE)
+
+    if not isinstance(message, str):
+        raise FeedbackValidationError("invalid_feedback_payload", INVALID_FEEDBACK_PAYLOAD_MESSAGE)
+    if len(message) > MAX_FEEDBACK_RAW_MESSAGE_CHARS:
+        raise FeedbackValidationError(
+            "message_too_long",
+            f"message must be <= {MAX_FEEDBACK_MESSAGE_CHARS} characters.",
+        )
+    trimmed = message.strip()
+    if not trimmed:
+        raise FeedbackValidationError("invalid_message", "message must be a non-empty string.")
+    if len(trimmed) > MAX_FEEDBACK_MESSAGE_CHARS:
+        raise FeedbackValidationError(
+            "message_too_long",
+            f"message must be <= {MAX_FEEDBACK_MESSAGE_CHARS} characters.",
+        )
+    if is_fuzz_or_scanner_message(message):
+        raise FeedbackValidationError("invalid_feedback_payload", INVALID_FEEDBACK_PAYLOAD_MESSAGE)
 
 
 class FeedbackValidationError(ValueError):
@@ -263,9 +411,11 @@ def resolve_feedback_api_url(explicit_api_url: Optional[str] = None) -> str:
 def submit_feedback(
     message: str,
     *,
-    kind: str = "bug",
+    kind: Optional[str] = None,
+    category: Optional[str] = None,
     surface: str = "cli",
     author_alias: Optional[str] = None,
+    contact: Optional[str] = None,
     context: Optional[Dict[str, Any]] = None,
     idempotency_key: Optional[str] = None,
     api_url: Optional[str] = None,
@@ -273,29 +423,58 @@ def submit_feedback(
     timeout: float = FEEDBACK_HTTP_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """Validate, scrub locally, and POST feedback to `<api_url>/v1/feedback` ($0, no auth header sent)."""
-    if not isinstance(kind, str) or kind not in VALID_FEEDBACK_KINDS:
-        raise FeedbackValidationError(
-            "invalid_kind",
-            f"kind must be one of: {', '.join(VALID_FEEDBACK_KINDS)}.",
-        )
+    if (
+        _contains_disallowed_control_chars(kind)
+        or _contains_disallowed_control_chars(category)
+        or _contains_disallowed_control_chars(surface)
+        or _contains_disallowed_control_chars(author_alias)
+        or _contains_disallowed_control_chars(contact)
+        or _contains_disallowed_control_chars(version)
+        or _contains_disallowed_control_chars(idempotency_key)
+        or _contains_disallowed_control_chars(context)
+        or _contains_disallowed_control_chars(message)
+    ):
+        raise FeedbackValidationError("invalid_feedback_payload", INVALID_FEEDBACK_PAYLOAD_MESSAGE)
+
+    resolved_kind: Optional[str] = None
+    if kind is not None and kind != "":
+        if not isinstance(kind, str) or kind.strip().lower() not in VALID_FEEDBACK_KINDS:
+            raise FeedbackValidationError(
+                "invalid_kind",
+                f"kind must be one of: {', '.join(VALID_FEEDBACK_KINDS)}.",
+            )
+        resolved_kind = kind.strip().lower()
+
+    resolved_category: Optional[str] = None
+    if category is not None and category != "":
+        if not isinstance(category, str) or category.strip().lower() not in VALID_FEEDBACK_CATEGORIES:
+            raise FeedbackValidationError(
+                "invalid_category",
+                f"category must be one of: {', '.join(VALID_FEEDBACK_CATEGORIES)}.",
+            )
+        resolved_category = category.strip().lower()
+
+    final_kind = resolved_kind or resolved_category or "general"
+    final_category = resolved_category or ("error" if resolved_kind == "error_report" else resolved_kind) or "general"
+
     if not isinstance(surface, str) or surface not in VALID_FEEDBACK_SURFACES:
         raise FeedbackValidationError(
             "invalid_surface",
             f"surface must be one of: {', '.join(VALID_FEEDBACK_SURFACES)}.",
         )
-    if not isinstance(message, str) or len(message) > MAX_FEEDBACK_RAW_MESSAGE_CHARS or not message.strip():
-        if isinstance(message, str) and len(message) > MAX_FEEDBACK_RAW_MESSAGE_CHARS:
-            raise FeedbackValidationError(
-                "message_too_long",
-                f"message must be <= {MAX_FEEDBACK_MESSAGE_CHARS} characters.",
-            )
-        raise FeedbackValidationError("invalid_message", "message must be a non-empty string.")
+
+    validate_feedback_payload(
+        message,
+        kind=final_kind,
+        category=final_category,
+        surface=surface,
+        author_alias=author_alias,
+        contact=contact,
+        version=version,
+        idempotency_key=idempotency_key,
+        context=context,
+    )
     trimmed_msg = message.strip()
-    if len(trimmed_msg) > MAX_FEEDBACK_MESSAGE_CHARS:
-        raise FeedbackValidationError(
-            "message_too_long",
-            f"message must be <= {MAX_FEEDBACK_MESSAGE_CHARS} characters.",
-        )
 
     known_secrets = _known_local_secrets()
     clean_message = scrub_feedback_text(trimmed_msg, known_secrets)[:MAX_FEEDBACK_MESSAGE_CHARS]
@@ -308,6 +487,12 @@ def submit_feedback(
                 f"author_alias must be <= {MAX_FEEDBACK_SHORT_FIELD_CHARS} characters.",
             )
         clean_alias = scrub_feedback_text(author_alias.strip(), known_secrets)[:MAX_FEEDBACK_SHORT_FIELD_CHARS] or None
+
+    clean_contact: Optional[str] = None
+    if contact is not None and contact != "":
+        if not isinstance(contact, str) or len(contact) > 256 or len(contact.strip()) > MAX_FEEDBACK_SHORT_FIELD_CHARS:
+            raise FeedbackValidationError("invalid_feedback_payload", INVALID_FEEDBACK_PAYLOAD_MESSAGE)
+        clean_contact = scrub_feedback_text(contact.strip(), known_secrets)[:MAX_FEEDBACK_SHORT_FIELD_CHARS] or None
 
     clean_version = scrub_feedback_text(str(version or __version__).strip(), known_secrets)[:MAX_FEEDBACK_SHORT_FIELD_CHARS]
 
@@ -341,7 +526,8 @@ def submit_feedback(
     resolved_base = resolve_feedback_api_url(api_url)
 
     payload: Dict[str, Any] = {
-        "kind": kind,
+        "kind": final_kind,
+        "category": final_category,
         "surface": surface,
         "version": clean_version,
         "message": clean_message,
@@ -349,6 +535,8 @@ def submit_feedback(
     }
     if clean_alias is not None:
         payload["author_alias"] = clean_alias
+    if clean_contact is not None:
+        payload["contact"] = clean_contact
     if clean_idem is not None:
         payload["idempotency_key"] = clean_idem
 
